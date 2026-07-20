@@ -1,0 +1,10 @@
+node_modules/
+.next/
+out/
+.env*
+!.env.example
+data/*.db
+data/*.db-shm
+data/*.db-wal
+npm-debug.log*
+*.tsbuildinfo
