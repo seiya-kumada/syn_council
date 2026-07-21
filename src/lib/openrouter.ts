@@ -1,6 +1,7 @@
 import "server-only";
 
 import type { Citation, OpenRouterModel, Usage } from "./types";
+import { completionChoiceFrom } from "./openrouter-payload";
 
 const API_BASE = "https://openrouter.ai/api/v1";
 const REQUEST_TIMEOUT_MS = 120_000;
@@ -181,12 +182,15 @@ interface ChatInput {
   signal?: AbortSignal;
   jsonMode?: boolean;
   webSearch?: { remainingRequests: number };
+  reasoning?: { effort: "low" | "minimal"; exclude: boolean };
 }
 
 interface ChatResult {
   content: string;
   usage: Usage;
   generationId: string | null;
+  finishReason: string | null;
+  nativeFinishReason: string | null;
   citations: Citation[];
   empty: boolean;
 }
@@ -238,6 +242,7 @@ export async function completeChat(input: ChatInput): Promise<ChatResult> {
           temperature: 0.4,
           stream: false,
           ...webSearchPlugin(input),
+          ...(input.reasoning ? { reasoning: input.reasoning } : {}),
           ...(input.jsonMode ? { response_format: { type: "json_object" } } : {}),
         }),
         signal: combinedSignal(input.signal),
@@ -252,13 +257,14 @@ export async function completeChat(input: ChatInput): Promise<ChatResult> {
       }
       const body = await response.json() as {
         id?: string;
-        choices?: Array<{ message?: { content?: string; annotations?: unknown } }>;
+        choices?: unknown;
         usage?: unknown;
       };
-      const content = body.choices?.[0]?.message?.content?.trim() ?? "";
+      const choice = completionChoiceFrom(body);
+      const content = choice.content;
       const currentUsage = usageFrom(body.usage, input.webSearch ? 1 : undefined);
       accumulatedUsage = mergeUsage(accumulatedUsage, currentUsage);
-      const citations = citationsFrom(body.choices?.[0]?.message?.annotations);
+      const citations = citationsFrom(choice.annotations);
       if (!content && !input.webSearch && attempt < 2) {
         maxTokens = Math.min(8000, Math.max(maxTokens + 600, maxTokens * 2));
         continue;
@@ -267,6 +273,8 @@ export async function completeChat(input: ChatInput): Promise<ChatResult> {
         content,
         usage: accumulatedUsage,
         generationId: body.id ?? response.headers.get("X-Generation-Id"),
+        finishReason: choice.finishReason,
+        nativeFinishReason: choice.nativeFinishReason,
         citations,
         empty: !content,
       };
@@ -302,6 +310,7 @@ export async function streamChat(
           temperature: 0.6,
           stream: true,
           ...webSearchPlugin(input),
+          ...(input.reasoning ? { reasoning: input.reasoning } : {}),
         }),
         signal: combinedSignal(input.signal),
       });
@@ -342,6 +351,8 @@ export async function streamChat(
     webSearchCostUsd: input.webSearch ? WEB_SEARCH_COST_USD : 0,
   };
   const citations: Citation[] = [];
+  let finishReason: string | null = null;
+  let nativeFinishReason: string | null = null;
 
   try {
     while (true) {
@@ -358,6 +369,8 @@ export async function streamChat(
             choices?: Array<{
               delta?: { content?: string; annotations?: unknown };
               message?: { annotations?: unknown };
+              finish_reason?: string | null;
+              native_finish_reason?: string | null;
             }>;
             usage?: unknown;
           };
@@ -369,6 +382,8 @@ export async function streamChat(
           if (chunk.usage) usage = usageFrom(chunk.usage, input.webSearch ? 1 : undefined);
           citations.push(...citationsFrom(chunk.choices?.[0]?.delta?.annotations));
           citations.push(...citationsFrom(chunk.choices?.[0]?.message?.annotations));
+          finishReason = chunk.choices?.[0]?.finish_reason ?? finishReason;
+          nativeFinishReason = chunk.choices?.[0]?.native_finish_reason ?? nativeFinishReason;
         }
       }
       if (done) break;
@@ -380,5 +395,13 @@ export async function streamChat(
   }
 
   if (!content.trim()) throw new OpenRouterError("モデルから空の応答が返されました。");
-  return { content: content.trim(), usage, generationId, citations: uniqueCitations(citations), empty: false };
+  return {
+    content: content.trim(),
+    usage,
+    generationId,
+    finishReason,
+    nativeFinishReason,
+    citations: uniqueCitations(citations),
+    empty: false,
+  };
 }

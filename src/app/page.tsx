@@ -42,7 +42,7 @@ const defaultConfig: SessionConfig = {
 };
 
 type SetupStatus = { configured: boolean; verified?: boolean; keyInfo?: { label: string; limit: number | null; limitRemaining: number | null; usage: number | null; isFreeTier: boolean } };
-type LiveMessage = { speaker: "a" | "b" | "moderator"; kind: DebateMessage["kind"]; round: number; content: string };
+type LiveMessage = { speaker: "a" | "b" | "moderator"; kind: DebateMessage["kind"]; cycle: number; round: number; content: string };
 
 async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, init);
@@ -116,17 +116,24 @@ function SetupPanel({ onReady }: { onReady: (status: SetupStatus) => void }) {
 }
 
 function MessageCard({ message, config, live = false }: { message: DebateMessage | LiveMessage; config: SessionConfig; live?: boolean }) {
-  const speakerName = message.speaker === "a" ? config.agentA.name : message.speaker === "b" ? config.agentB.name : "司会";
-  const name = message.kind === "research_plan"
+  const speakerName = message.speaker === "a" ? config.agentA.name : message.speaker === "b" ? config.agentB.name : message.speaker === "user" ? "あなた" : "司会";
+  const name = message.kind === "user_direction"
+    ? "追加の切り口"
+    : message.kind === "summary"
+      ? "司会の結論"
+      : message.kind === "research_plan"
     ? "司会の調査計画"
     : message.kind === "research"
       ? `事実確認（${speakerName}）`
       : speakerName;
-  const roundLabel = message.kind === "research_plan"
-    ? "議論前の検索判断"
+  const cycleLabel = `第${message.cycle}部`;
+  const roundLabel = message.kind === "user_direction"
+    ? `${cycleLabel}を開始`
+    : message.kind === "research_plan"
+    ? `${cycleLabel} · 議論前の検索判断`
     : message.kind === "research"
-      ? message.round === 0 ? "議論前の前提確認" : `ラウンド ${message.round}の発言前確認`
-      : `ラウンド ${message.round}`;
+      ? `${cycleLabel} · ${message.round === 0 ? "議論前の前提確認" : `ラウンド ${message.round}の発言前確認`}`
+      : `${cycleLabel} · ラウンド ${message.round}`;
   const content = message.kind === "moderator_decision" && !live
     ? (() => {
         try {
@@ -138,10 +145,12 @@ function MessageCard({ message, config, live = false }: { message: DebateMessage
   return (
     <article className={`message message-${message.speaker} ${message.kind === "moderator_decision" ? "message-decision" : ""} ${message.kind === "research" || message.kind === "research_plan" ? "message-research" : ""}`}>
       <header>
-        <span className="avatar">{message.speaker === "moderator" ? "M" : message.speaker.toUpperCase()}</span>
+        <span className="avatar">{message.speaker === "moderator" ? "M" : message.speaker === "user" ? "U" : message.speaker.toUpperCase()}</span>
         <div><strong>{name}</strong><small>{roundLabel}{live ? message.kind === "research" ? " · 検索中" : message.kind === "research_plan" ? " · 計画中" : " · 生成中" : ""}</small></div>
         {"usage" in message && <div className="message-meta">
           {message.usage.webSearchRequests > 0 && <span className="search-badge">検索 {message.usage.webSearchRequests}回</span>}
+          {message.finishReason === "length" && <span className="finish-badge">token上限</span>}
+          {message.finishReason === "content_filter" && <span className="finish-badge">内容制限</span>}
           <span className="message-cost">{money(message.usage.costUsd)}</span>
         </div>}
       </header>
@@ -167,6 +176,8 @@ function App() {
   const [live, setLive] = useState<LiveMessage | null>(null);
   const [running, setRunning] = useState(false);
   const [busySummary, setBusySummary] = useState(false);
+  const [continuationText, setContinuationText] = useState("");
+  const [busyContinuation, setBusyContinuation] = useState(false);
   const [error, setError] = useState("");
   const [modelsError, setModelsError] = useState("");
   const [elapsedNow, setElapsedNow] = useState(Date.now());
@@ -204,11 +215,25 @@ function App() {
   }, []);
 
   const modelMap = useMemo(() => new Map(models.map((model) => [model.id, model])), [models]);
+  const currentCycleMessages = useMemo(
+    () => (current?.messages ?? []).filter((message) => message.cycle === current?.cycleNumber),
+    [current?.messages, current?.cycleNumber],
+  );
+  const cycleUsage = useMemo(() => currentCycleMessages.reduce((total, message) => ({
+    promptTokens: total.promptTokens + message.usage.promptTokens,
+    completionTokens: total.completionTokens + message.usage.completionTokens,
+    totalTokens: total.totalTokens + message.usage.totalTokens,
+    costUsd: total.costUsd + message.usage.costUsd,
+    webSearchRequests: total.webSearchRequests + message.usage.webSearchRequests,
+    webSearchCostUsd: total.webSearchCostUsd + message.usage.webSearchCostUsd,
+  }), { promptTokens: 0, completionTokens: 0, totalTokens: 0, costUsd: 0, webSearchRequests: 0, webSearchCostUsd: 0 }), [currentCycleMessages]);
   const costBySpeaker = useMemo(() => {
     const result = { a: 0, b: 0, moderator: 0 };
-    for (const message of current?.messages ?? []) result[message.speaker] += message.usage.costUsd;
+    for (const message of currentCycleMessages) {
+      if (message.speaker !== "user") result[message.speaker] += message.usage.costUsd;
+    }
     return result;
-  }, [current?.messages]);
+  }, [currentCycleMessages]);
   const elapsed = current?.startedAt
     ? Math.max(0, ((current.finishedAt ? new Date(current.finishedAt).getTime() : elapsedNow) - new Date(current.startedAt).getTime()) / 1000)
     : 0;
@@ -220,6 +245,7 @@ function App() {
       const data = await jsonFetch<{ session: SessionRecord }>(`/api/sessions/${id}`);
       setCurrent(data.session);
       setConfig(data.session.config);
+      setContinuationText("");
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "セッションを開けませんでした。");
     }
@@ -247,7 +273,7 @@ function App() {
           if (!line) continue;
           const event = JSON.parse(line.slice(5).trim()) as Record<string, unknown>;
           if (event.type === "message_start") {
-            setLive({ speaker: event.speaker as LiveMessage["speaker"], kind: event.kind as LiveMessage["kind"], round: event.round as number, content: "" });
+            setLive({ speaker: event.speaker as LiveMessage["speaker"], kind: event.kind as LiveMessage["kind"], cycle: event.cycle as number, round: event.round as number, content: "" });
           } else if (event.type === "message_delta") {
             setLive((value) => value ? { ...value, content: value.content + String(event.text) } : value);
           } else if (event.type === "message_complete") {
@@ -284,6 +310,7 @@ function App() {
         body: JSON.stringify(config),
       });
       setCurrent(data.session);
+      setContinuationText("");
       setSessions((value) => [data.session, ...value]);
       await consumeRun(data.session.id);
     } catch (reason) {
@@ -324,6 +351,27 @@ function App() {
       setError(reason instanceof Error ? reason.message : "要約を生成できませんでした。");
     } finally {
       setBusySummary(false);
+    }
+  }
+
+  async function continueWithDirection(event: FormEvent) {
+    event.preventDefault();
+    if (!current || !continuationText.trim()) return;
+    setBusyContinuation(true);
+    setError("");
+    try {
+      const data = await jsonFetch<{ session: SessionRecord }>(`/api/sessions/${current.id}/continue`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ direction: continuationText }),
+      });
+      setCurrent(data.session);
+      setContinuationText("");
+      await consumeRun(data.session.id);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "再議論を開始できませんでした。");
+    } finally {
+      setBusyContinuation(false);
     }
   }
 
@@ -409,7 +457,7 @@ function App() {
         <section className="conversation-panel">
           <header className="conversation-header">
             <div><p className="eyebrow">COUNCIL FLOOR</p><h2>{current?.config.topic || "新しい議論"}</h2></div>
-            {current && <span className={`status-badge status-${current.status}`}>{current.status === "running" ? "議論中" : current.status === "ready" ? "準備中" : "終了"}</span>}
+            {current && <span className={`status-badge status-${current.status}`}>第{current.cycleNumber}部 · {current.status === "running" ? "議論中" : current.status === "ready" ? "準備中" : "終了"}</span>}
           </header>
           {current?.terminationReason && !running && (
             <section className={`stop-notice stop-notice-${current.status}`} role="status">
@@ -422,6 +470,16 @@ function App() {
             {current?.messages?.filter((message) => message.kind !== "research_decision").map((message) => <MessageCard key={message.id} message={message} config={current.config} />)}
             {live && current && <MessageCard message={live} config={current.config} live />}
           </div>
+          {current?.status === "completed" && !running && (
+            <form className="continuation-panel" onSubmit={continueWithDirection}>
+              <div><strong>別の切り口で再議論</strong><p>これまでの議論・結論・検索結果を引き継ぎ、不足する事実だけを追加検索します。</p></div>
+              <Textarea rows={2} maxLength={2000} value={continuationText} onChange={(event) => setContinuationText(event.target.value)} placeholder="例：費用ではなく、安全性と運用負荷の観点から再検討して" disabled={busyContinuation} required />
+              <Button type="submit" disabled={busyContinuation || !continuationText.trim()}>{busyContinuation ? "再議論を準備中…" : "この切り口で再議論"}</Button>
+            </form>
+          )}
+          {current?.status === "ready" && !running && (
+            <footer className="conversation-actions"><Button onClick={() => void consumeRun(current.id)}>議論を再開</Button></footer>
+          )}
           {current && !running && current.status !== "ready" && (
             <footer className="conversation-actions">
               {!current.finalSummary && <Button variant="secondary" disabled={busySummary} onClick={() => void summarize()}>{busySummary ? "要約中…" : "要約を生成"}</Button>}
@@ -434,20 +492,20 @@ function App() {
         <aside className="insights-panel">
           <section className="metrics-card">
             <p className="eyebrow">LIVE METER</p><h2>利用状況</h2>
-            <div className="cost-total"><span>合計料金</span><strong>{money(current?.usage.costUsd ?? 0)}</strong><small>/ {money(current?.config.maxCostUsd ?? config.maxCostUsd)}</small></div>
-            <div className="progress"><span style={{ width: `${Math.min(100, ((current?.usage.costUsd ?? 0) / (current?.config.maxCostUsd ?? config.maxCostUsd)) * 100)}%` }} /></div>
+            <div className="cost-total"><span>今回の料金</span><strong>{money(cycleUsage.costUsd)}</strong><small>/ {money(current?.config.maxCostUsd ?? config.maxCostUsd)} · 累計 {money(current?.usage.costUsd ?? 0)}</small></div>
+            <div className="progress"><span style={{ width: `${Math.min(100, (cycleUsage.costUsd / (current?.config.maxCostUsd ?? config.maxCostUsd)) * 100)}%` }} /></div>
             <dl className="metrics-grid">
-              <div><dt>ラウンド</dt><dd>{current?.completedRounds ?? 0}<small> / {current?.config.maxRounds ?? config.maxRounds}</small></dd></div>
+              <div><dt>今回のラウンド</dt><dd>{current ? current.completedRounds - current.cycleStartRound : 0}<small> / {current?.config.maxRounds ?? config.maxRounds}</small></dd></div>
               <div><dt>経過時間</dt><dd>{Math.floor(elapsed / 60)}:{String(Math.floor(elapsed % 60)).padStart(2, "0")}</dd></div>
-              <div><dt>入力token</dt><dd>{(current?.usage.promptTokens ?? 0).toLocaleString()}</dd></div>
-              <div><dt>出力token</dt><dd>{(current?.usage.completionTokens ?? 0).toLocaleString()}</dd></div>
-              <div><dt>Web検索</dt><dd>{current?.usage.webSearchRequests ?? 0}<small> 回</small></dd></div>
-              <div><dt>検索料金</dt><dd>{money(current?.usage.webSearchCostUsd ?? 0)}</dd></div>
+              <div><dt>入力token</dt><dd>{cycleUsage.promptTokens.toLocaleString()}</dd></div>
+              <div><dt>出力token</dt><dd>{cycleUsage.completionTokens.toLocaleString()}</dd></div>
+              <div><dt>Web検索</dt><dd>{cycleUsage.webSearchRequests}<small> 回</small></dd></div>
+              <div><dt>検索料金</dt><dd>{money(cycleUsage.webSearchCostUsd)}</dd></div>
             </dl>
             <div className="cost-breakdown">
-              <div><span>{current?.config.agentA.name ?? "AI A"}</span><strong>{money(costBySpeaker.a)} · 検索 {(current?.messages ?? []).filter((item) => item.speaker === "a").reduce((sum, item) => sum + (item.usage.webSearchRequests ?? 0), 0)}回</strong></div>
-              <div><span>{current?.config.agentB.name ?? "AI B"}</span><strong>{money(costBySpeaker.b)} · 検索 {(current?.messages ?? []).filter((item) => item.speaker === "b").reduce((sum, item) => sum + (item.usage.webSearchRequests ?? 0), 0)}回</strong></div>
-              <div><span>司会</span><strong>{money(costBySpeaker.moderator)} · 検索 {(current?.messages ?? []).filter((item) => item.speaker === "moderator").reduce((sum, item) => sum + (item.usage.webSearchRequests ?? 0), 0)}回</strong></div>
+              <div><span>{current?.config.agentA.name ?? "AI A"}</span><strong>{money(costBySpeaker.a)} · 検索 {currentCycleMessages.filter((item) => item.speaker === "a").reduce((sum, item) => sum + (item.usage.webSearchRequests ?? 0), 0)}回</strong></div>
+              <div><span>{current?.config.agentB.name ?? "AI B"}</span><strong>{money(costBySpeaker.b)} · 検索 {currentCycleMessages.filter((item) => item.speaker === "b").reduce((sum, item) => sum + (item.usage.webSearchRequests ?? 0), 0)}回</strong></div>
+              <div><span>司会</span><strong>{money(costBySpeaker.moderator)} · 検索 {currentCycleMessages.filter((item) => item.speaker === "moderator").reduce((sum, item) => sum + (item.usage.webSearchRequests ?? 0), 0)}回</strong></div>
             </div>
             {current?.terminationReason && <div className="termination">
               <span>終了理由</span>
@@ -463,7 +521,7 @@ function App() {
               {sessions.map((session) => (
                 <button key={session.id} className={current?.id === session.id ? "active" : ""} onClick={() => void openSession(session.id)} disabled={running}>
                   <strong>{session.config.topic}</strong>
-                  <span>{new Date(session.createdAt).toLocaleString("ja-JP")} · {money(session.usage.costUsd)}</span>
+                  <span>{new Date(session.createdAt).toLocaleString("ja-JP")} · 第{session.cycleNumber}部 · {money(session.usage.costUsd)}</span>
                 </button>
               ))}
             </div>

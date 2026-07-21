@@ -75,7 +75,10 @@ export function normalizeSessionConfig(input: unknown): SessionConfig {
   return config;
 }
 
-export function parseModeratorDecision(content: string): ModeratorDecision {
+export function parseModeratorDecision(content: string, finishReason: string | null = null): ModeratorDecision {
+  if (finishReason === "length") {
+    throw new Error("司会のJSONが出力token上限により途中で終了しました。判定内容が不完全なため、安全のため議論を停止しました。");
+  }
   const unfenced = content
     .trim()
     .replace(/^```(?:json)?\s*/i, "")
@@ -101,12 +104,12 @@ export function otherSpeaker(speaker: SpeakerKey): SpeakerKey {
 }
 
 export function getHardStopReason(
-  session: Pick<SessionRecord, "stopRequested" | "usage" | "completedRounds" | "config" | "startedAt">,
+  session: Pick<SessionRecord, "stopRequested" | "usage" | "completedRounds" | "cycleStartRound" | "cycleStartCostUsd" | "config" | "startedAt">,
   now = Date.now(),
 ): TerminationReason | null {
   if (session.stopRequested) return "user_stopped";
-  if (session.usage.costUsd >= session.config.maxCostUsd) return "cost_limit";
-  if (session.completedRounds >= session.config.maxRounds) return "max_rounds";
+  if (session.usage.costUsd - session.cycleStartCostUsd >= session.config.maxCostUsd) return "cost_limit";
+  if (session.completedRounds - session.cycleStartRound >= session.config.maxRounds) return "max_rounds";
   if (session.startedAt) {
     const deadline = new Date(session.startedAt).getTime() + session.config.maxDurationMinutes * 60_000;
     if (now >= deadline) return "time_limit";

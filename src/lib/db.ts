@@ -34,6 +34,9 @@ function createDatabase() {
       termination_reason TEXT,
       error_message TEXT,
       stop_requested INTEGER NOT NULL DEFAULT 0,
+      current_cycle INTEGER NOT NULL DEFAULT 1,
+      cycle_start_round INTEGER NOT NULL DEFAULT 0,
+      cycle_start_cost_usd REAL NOT NULL DEFAULT 0,
       completed_rounds INTEGER NOT NULL DEFAULT 0,
       prompt_tokens INTEGER NOT NULL DEFAULT 0,
       completion_tokens INTEGER NOT NULL DEFAULT 0,
@@ -51,12 +54,15 @@ function createDatabase() {
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
       sequence INTEGER NOT NULL,
+      cycle_number INTEGER NOT NULL DEFAULT 1,
       round_number INTEGER NOT NULL,
       speaker TEXT NOT NULL,
       kind TEXT NOT NULL,
       content TEXT NOT NULL,
       model TEXT NOT NULL,
       generation_id TEXT,
+      finish_reason TEXT,
+      native_finish_reason TEXT,
       prompt_tokens INTEGER NOT NULL DEFAULT 0,
       completion_tokens INTEGER NOT NULL DEFAULT 0,
       total_tokens INTEGER NOT NULL DEFAULT 0,
@@ -93,11 +99,17 @@ function migrateDatabase(database: DatabaseSync) {
   ensureColumn(database, "sessions", "web_search_requests", "INTEGER NOT NULL DEFAULT 0");
   ensureColumn(database, "sessions", "web_search_cost_usd", "REAL NOT NULL DEFAULT 0");
   ensureColumn(database, "sessions", "error_message", "TEXT");
+  ensureColumn(database, "sessions", "current_cycle", "INTEGER NOT NULL DEFAULT 1");
+  ensureColumn(database, "sessions", "cycle_start_round", "INTEGER NOT NULL DEFAULT 0");
+  ensureColumn(database, "sessions", "cycle_start_cost_usd", "REAL NOT NULL DEFAULT 0");
   ensureColumn(database, "messages", "web_search_requests", "INTEGER NOT NULL DEFAULT 0");
   ensureColumn(database, "messages", "web_search_cost_usd", "REAL NOT NULL DEFAULT 0");
   ensureColumn(database, "messages", "citations_json", "TEXT NOT NULL DEFAULT '[]'");
   ensureColumn(database, "messages", "research_key", "TEXT");
   ensureColumn(database, "messages", "research_question", "TEXT");
+  ensureColumn(database, "messages", "cycle_number", "INTEGER NOT NULL DEFAULT 1");
+  ensureColumn(database, "messages", "finish_reason", "TEXT");
+  ensureColumn(database, "messages", "native_finish_reason", "TEXT");
   database.exec(`UPDATE sessions
     SET error_message = CASE termination_reason
       WHEN 'api_error' THEN 'OpenRouter APIの呼び出し中にエラーが発生しました。詳細は当時保存されていません。'
@@ -110,9 +122,9 @@ function migrateDatabase(database: DatabaseSync) {
 
 export function getDb() {
   if (!globals.__synCouncilDb) globals.__synCouncilDb = createDatabase();
-  if (globals.__synCouncilSchemaVersion !== 4) {
+  if (globals.__synCouncilSchemaVersion !== 6) {
     migrateDatabase(globals.__synCouncilDb);
-    globals.__synCouncilSchemaVersion = 4;
+    globals.__synCouncilSchemaVersion = 6;
   }
   if (!globals.__synCouncilRecovered) {
     const now = new Date().toISOString();
@@ -134,6 +146,9 @@ type SessionRow = {
   termination_reason: TerminationReason | null;
   error_message: string | null;
   stop_requested: number;
+  current_cycle: number;
+  cycle_start_round: number;
+  cycle_start_cost_usd: number;
   completed_rounds: number;
   prompt_tokens: number;
   completion_tokens: number;
@@ -151,12 +166,15 @@ type MessageRow = {
   id: number;
   session_id: string;
   sequence: number;
+  cycle_number: number;
   round_number: number;
   speaker: DebateMessage["speaker"];
   kind: DebateMessage["kind"];
   content: string;
   model: string;
   generation_id: string | null;
+  finish_reason: string | null;
+  native_finish_reason: string | null;
   prompt_tokens: number;
   completion_tokens: number;
   total_tokens: number;
@@ -185,12 +203,15 @@ function mapMessage(row: MessageRow): DebateMessage {
     id: row.id,
     sessionId: row.session_id,
     sequence: row.sequence,
+    cycle: row.cycle_number,
     round: row.round_number,
     speaker: row.speaker,
     kind: row.kind,
     content: row.content,
     model: row.model,
     generationId: row.generation_id,
+    finishReason: row.finish_reason,
+    nativeFinishReason: row.native_finish_reason,
     usage: usageFromRow(row),
     citations: JSON.parse(row.citations_json) as DebateMessage["citations"],
     researchKey: row.research_key,
@@ -207,6 +228,9 @@ function mapSession(row: SessionRow, withMessages = false): SessionRecord {
     terminationReason: row.termination_reason,
     errorMessage: row.error_message,
     stopRequested: Boolean(row.stop_requested),
+    cycleNumber: row.current_cycle,
+    cycleStartRound: row.cycle_start_round,
+    cycleStartCostUsd: row.cycle_start_cost_usd,
     completedRounds: row.completed_rounds,
     usage: usageFromRow(row),
     finalSummary: row.final_summary,
@@ -270,12 +294,15 @@ export function requestStop(id: string) {
 
 export function addMessage(input: {
   sessionId: string;
+  cycle?: number;
   round: number;
   speaker: DebateMessage["speaker"];
   kind: DebateMessage["kind"];
   content: string;
   model: string;
   generationId?: string | null;
+  finishReason?: string | null;
+  nativeFinishReason?: string | null;
   usage?: Usage;
   citations?: DebateMessage["citations"];
   researchKey?: string | null;
@@ -292,22 +319,29 @@ export function addMessage(input: {
   };
   const sequenceRow = db.prepare("SELECT COALESCE(MAX(sequence), 0) + 1 AS next FROM messages WHERE session_id = ?")
     .get(input.sessionId) as { next: number };
+  const cycleRow = db.prepare("SELECT current_cycle FROM sessions WHERE id = ?")
+    .get(input.sessionId) as { current_cycle: number } | undefined;
+  if (!cycleRow) throw new Error("セッションが見つかりません。");
   const now = new Date().toISOString();
   const result = db.prepare(`INSERT INTO messages (
-      session_id, sequence, round_number, speaker, kind, content, model, generation_id,
+      session_id, sequence, cycle_number, round_number, speaker, kind, content, model, generation_id,
+      finish_reason, native_finish_reason,
       prompt_tokens, completion_tokens, total_tokens, cost_usd,
       web_search_requests, web_search_cost_usd, citations_json,
       research_key, research_question, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
     .run(
       input.sessionId,
       sequenceRow.next,
+      input.cycle ?? cycleRow.current_cycle,
       input.round,
       input.speaker,
       input.kind,
       input.content,
       input.model,
       input.generationId ?? null,
+      input.finishReason ?? null,
+      input.nativeFinishReason ?? null,
       usage.promptTokens,
       usage.completionTokens,
       usage.totalTokens,
@@ -353,6 +387,43 @@ export function finishSession(id: string, status: SessionStatus, reason: Termina
 
 export function saveFinalSummary(id: string, summary: string) {
   getDb().prepare("UPDATE sessions SET final_summary = ? WHERE id = ?").run(summary, id);
+}
+
+export function prepareContinuation(id: string, direction: string) {
+  const content = direction.trim();
+  if (!content) throw new Error("追加の切り口を入力してください。");
+  if (content.length > 2000) throw new Error("追加の切り口は2000文字以内で入力してください。");
+
+  const current = getSession(id);
+  if (!current) throw new Error("セッションが見つかりません。");
+  if (current.status !== "completed") throw new Error("結論まで完了したセッションだけ再議論できます。");
+
+  const db = getDb();
+  const nextCycle = current.cycleNumber + 1;
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const result = db.prepare(`UPDATE sessions SET
+        status = 'ready', current_cycle = ?, cycle_start_round = completed_rounds,
+        cycle_start_cost_usd = cost_usd, termination_reason = NULL, error_message = NULL,
+        stop_requested = 0, final_summary = NULL, started_at = NULL, finished_at = NULL
+      WHERE id = ? AND status = 'completed'`)
+      .run(nextCycle, id);
+    if (result.changes !== 1) throw new Error("このセッションは再開できません。");
+    addMessage({
+      sessionId: id,
+      cycle: nextCycle,
+      round: current.completedRounds,
+      speaker: "user",
+      kind: "user_direction",
+      content,
+      model: "user",
+    });
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+  return getSession(id, true)!;
 }
 
 export function deleteSession(id: string) {

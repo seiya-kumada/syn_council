@@ -55,6 +55,13 @@ test("不正な司会判定を拒否する", () => {
   assert.throws(() => parseModeratorDecision('{"decision":"maybe","reason":"不明"}'), /decision/);
 });
 
+test("token上限で途中終了した司会JSONは原因を明示して拒否する", () => {
+  assert.throws(
+    () => parseModeratorDecision('{"decision":"continue","reason":"途中', "length"),
+    /出力token上限により途中で終了/,
+  );
+});
+
 function session(overrides: Partial<SessionRecord> = {}): SessionRecord {
   return {
     id: "test",
@@ -63,6 +70,9 @@ function session(overrides: Partial<SessionRecord> = {}): SessionRecord {
     terminationReason: null,
     errorMessage: null,
     stopRequested: false,
+    cycleNumber: 1,
+    cycleStartRound: 0,
+    cycleStartCostUsd: 0,
     completedRounds: 0,
     usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0, costUsd: 0, webSearchRequests: 0, webSearchCostUsd: 0 },
     finalSummary: null,
@@ -81,6 +91,20 @@ test("料金、ラウンド、時間のハード上限を検出する", () => {
   assert.equal(getHardStopReason(session({ usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2, costUsd: 1, webSearchRequests: 1, webSearchCostUsd: 0.005 } })), "cost_limit");
   assert.equal(getHardStopReason(session({ completedRounds: 10 })), "max_rounds");
   assert.equal(getHardStopReason(session(), new Date("2026-01-01T00:31:00.000Z").getTime()), "time_limit");
+});
+
+test("再議論では料金とラウンドの上限を新しいサイクルから数える", () => {
+  const resumed = session({
+    cycleNumber: 2,
+    cycleStartRound: 10,
+    completedRounds: 11,
+    cycleStartCostUsd: 0.8,
+    startedAt: null,
+    usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2, costUsd: 0.9, webSearchRequests: 1, webSearchCostUsd: 0.005 },
+  });
+  assert.equal(getHardStopReason(resumed), null);
+  assert.equal(getHardStopReason({ ...resumed, completedRounds: 20 }), "max_rounds");
+  assert.equal(getHardStopReason({ ...resumed, usage: { ...resumed.usage, costUsd: 1.8 } }), "cost_limit");
 });
 
 test("通信切断をユーザー向けの終了理由として表示できる", () => {

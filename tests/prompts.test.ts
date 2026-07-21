@@ -30,15 +30,31 @@ const research: DebateMessage = {
   id: 1,
   sessionId: "session",
   sequence: 1,
+  cycle: 1,
   round: 0,
   speaker: "moderator",
   kind: "research",
   content: "Model Alphaの公式ページを確認した。",
   model: "vendor/moderator",
   generationId: "generation",
+  finishReason: "stop",
+  nativeFinishReason: "stop",
   usage: { promptTokens: 10, completionTokens: 10, totalTokens: 20, costUsd: 0.01, webSearchRequests: 1, webSearchCostUsd: 0.005 },
   citations: [{ title: "Model Alpha - Official", url: "https://example.com/model-alpha" }],
   createdAt: "2026-07-20T00:00:00.000Z",
+};
+
+const direction: DebateMessage = {
+  ...research,
+  id: 2,
+  sequence: 2,
+  cycle: 2,
+  speaker: "user",
+  kind: "user_direction",
+  content: "費用ではなく安全性の観点から再検討して",
+  model: "user",
+  usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0, costUsd: 0, webSearchRequests: 0, webSearchCostUsd: 0 },
+  citations: [],
 };
 
 test("事前調査プロンプトは検索を先に実行し暫定回答を禁止する", () => {
@@ -49,17 +65,28 @@ test("事前調査プロンプトは検索を先に実行し暫定回答を禁�
   assert.match(prompt[1].content, /Model AlphaとModel Beta/);
 });
 
+test("一般的な調査ではOpenRouterカタログへの言及を含めない", () => {
+  const prompt = researchSubjectPrompt(config, "東京都のEV購入補助金", "現在の補助額はいくらか", null);
+  assert.doesNotMatch(prompt[0].content, /OpenRouter/);
+  assert.doesNotMatch(prompt[1].content, /OpenRouter/);
+
+  const plan = researchPlanPrompt(config, 3, "");
+  assert.doesNotMatch(plan[1].content, /OpenRouter/);
+});
+
 test("司会はお題を限定せず調査計画をJSONで作る", () => {
   const prompt = researchPlanPrompt(config, 3, "Model Alpha、Model Beta");
   assert.match(prompt[0].content, /お題の種類を限定せず/);
   assert.match(prompt[0].content, /research_key/);
   assert.match(prompt[1].content, /Model Alpha、Model Beta/);
+  assert.match(prompt[0].content, /questionは120文字以内/);
 });
 
 test("発言者は共有証拠を確認して検索要否を判定する", () => {
   const prompt = speakerSearchDecisionPrompt(config, [research], "a", 1, 2);
   assert.match(prompt[0].content, /重複検索しません/);
   assert.match(prompt[1].content, /https:\/\/example\.com\/model-alpha/);
+  assert.match(prompt[0].content, /reasonは100文字以内/);
 });
 
 test("調査内容と引用URLを共有証拠へ含める", () => {
@@ -77,4 +104,19 @@ test("議論役へ検索前の推測を本文に残さないよう指示する",
   const prompt = debatePrompt(config, [research], "b", 1, 2);
   assert.match(prompt[0].content, /検索前の推測や暫定回答を本文に残さない/);
   assert.match(prompt[0].content, /実在しない.*否定してはいけません/);
+});
+
+test("追加の切り口を調査・発言・司会・結論へ引き継ぐ", () => {
+  const messages = [research, direction];
+  const plan = researchPlanPrompt(config, 2, "", direction.content, ["Model Alpha|提供状況|2026-07-20"]);
+  const debate = debatePrompt(config, messages, "a", 2);
+  const moderator = moderatorPrompt(config, messages, 2);
+  assert.match(plan[1].content, /安全性の観点/);
+  assert.match(plan[1].content, /新たに必要な基礎調査だけ/);
+  assert.match(plan[1].content, /Model Alpha\|提供状況/);
+  assert.match(debate[1].content, /ユーザーからの追加の切り口/);
+  assert.match(debate[1].content, /過去の結論をそのまま繰り返さず/);
+  assert.match(moderator[1].content, /追加の切り口がある場合/);
+  assert.match(moderator[0].content, /reasonは200文字以内/);
+  assert.match(moderator[0].content, /next_instructionは300文字以内/);
 });

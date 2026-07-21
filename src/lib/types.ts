@@ -61,12 +61,15 @@ export interface DebateMessage {
   id: number;
   sessionId: string;
   sequence: number;
+  cycle: number;
   round: number;
-  speaker: "a" | "b" | "moderator";
-  kind: "research_plan" | "research_decision" | "research" | "debate" | "moderator_decision" | "summary" | "partial";
+  speaker: "a" | "b" | "moderator" | "user";
+  kind: "user_direction" | "research_plan" | "research_decision" | "research" | "debate" | "moderator_decision" | "summary" | "partial";
   content: string;
   model: string;
   generationId: string | null;
+  finishReason: string | null;
+  nativeFinishReason: string | null;
   usage: Usage;
   citations: Citation[];
   researchKey?: string | null;
@@ -81,6 +84,9 @@ export interface SessionRecord {
   terminationReason: TerminationReason | null;
   errorMessage: string | null;
   stopRequested: boolean;
+  cycleNumber: number;
+  cycleStartRound: number;
+  cycleStartCostUsd: number;
   completedRounds: number;
   usage: Usage;
   finalSummary: string | null;

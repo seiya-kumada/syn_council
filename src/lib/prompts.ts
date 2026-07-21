@@ -22,39 +22,65 @@ export function evidenceLedger(messages: DebateMessage[]) {
 function transcript(config: SessionConfig, messages: DebateMessage[]) {
   if (!messages.length) return "（まだ発言はありません）";
   return messages
-    .filter((message) => message.kind === "debate" || message.kind === "partial")
+    .filter((message) => message.kind === "user_direction" || message.kind === "debate" || message.kind === "partial" || message.kind === "summary")
     .map((message) => {
+      if (message.kind === "user_direction") {
+        return `[第${message.cycle}部・ユーザーからの追加の切り口]\n${message.content}`;
+      }
+      if (message.kind === "summary") {
+        return `[第${message.cycle}部・司会の結論]\n${message.content}`;
+      }
       const name = message.speaker === "a" ? config.agentA.name : config.agentB.name;
-      return `[ラウンド${message.round}・${name}]\n${message.content}${sources(message)}`;
+      return `[第${message.cycle}部・ラウンド${message.round}・${name}]\n${message.content}${sources(message)}`;
     })
     .join("\n\n");
 }
 
-export function researchPlanPrompt(config: SessionConfig, maxItems: number, catalogHints: string) {
+export function latestUserDirection(messages: DebateMessage[]) {
+  return [...messages].reverse().find((message) => message.kind === "user_direction")?.content ?? "";
+}
+
+function directionLine(direction: string) {
+  return direction ? `\nユーザーからの追加の切り口: ${direction}` : "";
+}
+
+export function researchPlanPrompt(config: SessionConfig, maxItems: number, catalogHints: string, direction = "", existingResearchKeys: string[] = []) {
   const today = new Date().toISOString().slice(0, 10);
+  const catalogSection = catalogHints
+    ? `\n\n参考として、アプリが現在のOpenRouterモデル一覧から検出した名称:\n${catalogHints}`
+    : "";
   return [
     {
       role: "system" as const,
-      content: `あなたは議論前の調査計画を作る中立な司会です。お題の種類を限定せず、議論開始前に事実確認が必要な前提だけを抽出してください。意見、価値判断、将来予測そのものは検索項目にしません。比較対象が複数ある場合は、対象ごとの基礎事実を漏らさないでください。
+      content: `あなたは議論前の調査計画を作る中立な司会です。お題の種類を限定せず、議論開始前に事実確認が必要な前提だけを抽出してください。意見、価値判断、将来予測そのものは検索項目にしません。比較対象が複数ある場合は、対象ごとの基礎事実を漏らさないでください。確認済みの証拠キーと同じ事実は計画へ含めず、追加の切り口に必要な未確認事項だけを選んでください。
 
 各項目には、重複検索を防ぐためのresearch_keyを「対象|確認事項|基準日」の形式で付けます。同じ事実は同じキーになるよう簡潔に正規化してください。検索可能な項目は最大${maxItems}件です。重要度の高い順に並べてください。現在日は${today}です。
 
-必ずJSONだけを返してください。形式は {"items":[{"research_key":"対象|確認事項|基準日","entity":"調査対象","question":"1回の検索で確認する具体的な質問","reason":"議論開始前に必要な理由"}]} です。事実検索が不要ならitemsを空配列にしてください。`,
+questionは120文字以内、reasonは80文字以内にしてください。必ずJSONだけを返してください。形式は {"items":[{"research_key":"対象|確認事項|基準日","entity":"調査対象","question":"1回の検索で確認する具体的な質問","reason":"議論開始前に必要な理由"}]} です。事実検索が不要ならitemsを空配列にしてください。`,
     },
     {
       role: "user" as const,
-      content: `お題: ${config.topic}\n議論の目的: ${config.objective || "多角的に検討し、実用的な結論へ近づく"}\n\n参考として、アプリが現在のOpenRouterモデル一覧から検出した名称:\n${catalogHints || "（該当なし。モデル比較とは限りません）"}\n\nこのお題に必要な基礎調査を計画してください。`,
+      content: `お題: ${config.topic}\n議論の目的: ${config.objective || "多角的に検討し、実用的な結論へ近づく"}${directionLine(direction)}\n\n確認済みの証拠キー:\n${existingResearchKeys.length ? existingResearchKeys.map((key) => `- ${key}`).join("\n") : "（なし）"}${catalogSection}\n\n${direction ? "過去の調査を前提に、追加の切り口を検討するため新たに必要な基礎調査だけ" : "このお題に必要な基礎調査"}を計画してください。`,
     },
   ];
 }
 
-export function researchSubjectPrompt(config: SessionConfig, subject: string, question: string, openRouterCatalogEvidence: string) {
+export function researchSubjectPrompt(config: SessionConfig, subject: string, question: string, openRouterCatalogEvidence: string | null, direction = "") {
+  const catalogGuidance = openRouterCatalogEvidence
+    ? "検索結果とOpenRouterカタログ情報を確認してから"
+    : "検索結果を確認してから";
+  const catalogRules = openRouterCatalogEvidence
+    ? " OpenRouterカタログにモデルIDがある場合、少なくともOpenRouterで提供されている事実は確認済みとして扱い、「存在を確認できない」と書いてはいけません。"
+    : "";
+  const catalogSection = openRouterCatalogEvidence
+    ? `\n\nOpenRouterの現在のモデル一覧との照合結果:\n${openRouterCatalogEvidence}`
+    : "";
   return [
     {
       role: "system" as const,
-      content: `あなたは議論開始前の事実調査担当です。このリクエストには対象を1つに限定したWeb検索結果が自動で添付されます。検索結果とOpenRouterカタログ情報を確認してから、統合済みの最終報告だけを書いてください。検索前の推測、思考過程、暫定回答は一切出力しないでください。
+      content: `あなたは議論開始前の事実調査担当です。このリクエストには対象を1つに限定したWeb検索結果が自動で添付されます。${catalogGuidance}、統合済みの最終報告だけを書いてください。検索前の推測、思考過程、暫定回答は一切出力しないでください。
 
-調査対象は「${subject}」だけです。他の候補へ調査を広げないでください。製品名・モデル名の存在、提供状況、日付、価格、仕様など、議論の前提となる検証可能な事実を確認してください。固有名詞は表記揺れや類似名と混同しないでください。OpenRouterカタログにモデルIDがある場合、少なくともOpenRouterで提供されている事実は確認済みとして扱い、「存在を確認できない」と書いてはいけません。開発元公式サイトで確認できない情報は、その範囲を明示して「開発元公式では未確認」と書いてください。
+調査対象は「${subject}」だけです。他の候補へ調査を広げないでください。製品名・モデル名の存在、提供状況、日付、価格、仕様など、議論の前提となる検証可能な事実を確認してください。固有名詞は表記揺れや類似名と混同しないでください。${catalogRules} 開発元公式サイトで確認できない情報は、その範囲を明示して「開発元公式では未確認」と書いてください。
 
 出力は日本語で、次の見出しを使った簡潔な調査報告だけにしてください。
 ## 確認できた前提
@@ -63,7 +89,7 @@ export function researchSubjectPrompt(config: SessionConfig, subject: string, qu
     },
     {
       role: "user" as const,
-      content: `お題: ${config.topic}\n議論の目的: ${config.objective || "多角的に検討し、実用的な結論へ近づく"}\n調査対象: ${subject}\n検証する質問: ${question}\n\nOpenRouterの現在のモデル一覧との照合結果:\n${openRouterCatalogEvidence}\n\n「${question}」に答えるため、開発元・政府・原論文などの一次資料を優先して検証してください。`,
+      content: `お題: ${config.topic}\n議論の目的: ${config.objective || "多角的に検討し、実用的な結論へ近づく"}${directionLine(direction)}\n調査対象: ${subject}\n検証する質問: ${question}${catalogSection}\n\n「${question}」に答えるため、開発元・政府・原論文などの一次資料を優先して検証してください。`,
     },
   ];
 }
@@ -77,6 +103,7 @@ export function speakerSearchDecisionPrompt(
 ) {
   const self = speaker === "a" ? config.agentA : config.agentB;
   const today = new Date().toISOString().slice(0, 10);
+  const direction = latestUserDirection(messages);
   return [
     {
       role: "system" as const,
@@ -84,17 +111,21 @@ export function speakerSearchDecisionPrompt(
 
 検索できるのは最大1件で、残り上限は${remainingSearches}回です。検索が必要なら最重要の未確認事実を1つ選び、research_keyを「対象|確認事項|基準日」の形式で作ってください。現在日は${today}です。検索前の主張本文は作成しないでください。
 
-必ずJSONだけを返してください。形式は {"search_needed":true または false,"research_key":"既存キーまたは新規キー","entity":"調査対象","question":"検索で確認する具体的な質問","reason":"必要または不要の理由"} です。`,
+questionは160文字以内、reasonは100文字以内にしてください。必ずJSONだけを返してください。形式は {"search_needed":true または false,"research_key":"既存キーまたは新規キー","entity":"調査対象","question":"検索で確認する具体的な質問","reason":"必要または不要の理由"} です。`,
     },
     {
       role: "user" as const,
-      content: `お題: ${config.topic}\n議論の目的: ${config.objective || "多角的に検討し、実用的な結論へ近づく"}\n役割: ${self.role}\nラウンド: ${round}\n\n共有証拠台帳:\n${evidenceLedger(messages)}\n\nこれまでの議論:\n${transcript(config, messages)}\n\n次の発言前に追加検索が必要か判定してください。`,
+      content: `お題: ${config.topic}\n議論の目的: ${config.objective || "多角的に検討し、実用的な結論へ近づく"}${directionLine(direction)}\n役割: ${self.role}\nラウンド: ${round}\n\n共有証拠台帳:\n${evidenceLedger(messages)}\n\nこれまでの議論:\n${transcript(config, messages)}\n\n次の発言前に追加検索が必要か判定してください。`,
     },
   ];
 }
 
 function lastInstruction(messages: DebateMessage[]) {
+  const latestDirection = [...messages].reverse().find((message) => message.kind === "user_direction");
   const latest = [...messages].reverse().find((message) => message.kind === "moderator_decision");
+  if (latestDirection && (!latest || latestDirection.sequence > latest.sequence)) {
+    return `ユーザーの追加指示を優先してください: ${latestDirection.content}`;
+  }
   if (!latest) return "特になし";
   try {
     const parsed = JSON.parse(latest.content) as ModeratorDecision;
@@ -114,6 +145,7 @@ export function debatePrompt(
 ) {
   const self = speaker === "a" ? config.agentA : config.agentB;
   const opponent = speaker === "a" ? config.agentB : config.agentA;
+  const direction = latestUserDirection(messages);
   return [
     {
       role: "system" as const,
@@ -123,25 +155,27 @@ export function debatePrompt(
     },
     {
       role: "user" as const,
-      content: `お題: ${config.topic}\n議論の目的: ${config.objective || "多角的に検討し、実用的な結論へ近づく"}\n現在のラウンド: ${round}\n司会からの次の論点: ${lastInstruction(messages)}\n発言前の確認結果: ${verificationNote || "共有証拠台帳を使用"}\n\n共有された調査結果:\n${evidenceLedger(messages)}\n\nこれまでの議論:\n${transcript(config, messages)}\n\n「${self.name}」として次の発言をしてください。`,
+      content: `お題: ${config.topic}\n議論の目的: ${config.objective || "多角的に検討し、実用的な結論へ近づく"}${directionLine(direction)}\n現在のラウンド: ${round}\n司会からの次の論点: ${lastInstruction(messages)}\n発言前の確認結果: ${verificationNote || "共有証拠台帳を使用"}\n\n共有された調査結果:\n${evidenceLedger(messages)}\n\nこれまでの議論:\n${transcript(config, messages)}\n\n過去の結論をそのまま繰り返さず、現在の追加の切り口に答える進展を作ってください。\n「${self.name}」として次の発言をしてください。`,
     },
   ];
 }
 
 export function moderatorPrompt(config: SessionConfig, messages: DebateMessage[], round: number, webSearchRemaining = 0) {
+  const direction = latestUserDirection(messages);
   return [
     {
       role: "system" as const,
-      content: `あなたは2者間の議論を管理する中立な司会です。議論には参加せず、議論が目的を達成したかだけを判定してください。共有された調査結果と参照元を共通の事実基盤として扱い、根拠に反する発言や未確認の断定があれば、その解消を次の論点に指定してください。\n\n次の場合はfinishを選びます。\n- 主要な論点が十分に検討され、結論または明確な相違点が得られた\n- 新しい情報が増えず、主張が繰り返されている\n- これ以上の継続に実用的な価値がない\n\nまだ重要な論点が未検討で、次の1ラウンドで進展が期待できる場合だけcontinueを選びます。${webSearchRemaining > 0 ? `この応答にはExaのWeb検索結果が1回分自動で添付されます。残り検索上限は${webSearchRemaining}回です。検索結果を確認し、検索前の暫定判断を出力に残さないでください。` : ""}必ずJSONオブジェクトだけを返してください。形式は {"decision":"continue または finish","reason":"判定理由","next_instruction":"継続時に次に検討すべき具体的な論点。終了時は空文字"} です。`,
+      content: `あなたは2者間の議論を管理する中立な司会です。議論には参加せず、議論が目的を達成したかだけを判定してください。共有された調査結果と参照元を共通の事実基盤として扱い、根拠に反する発言や未確認の断定があれば、その解消を次の論点に指定してください。\n\n次の場合はfinishを選びます。\n- 主要な論点が十分に検討され、結論または明確な相違点が得られた\n- 新しい情報が増えず、主張が繰り返されている\n- これ以上の継続に実用的な価値がない\n\nまだ重要な論点が未検討で、次の1ラウンドで進展が期待できる場合だけcontinueを選びます。${webSearchRemaining > 0 ? `この応答にはExaのWeb検索結果が1回分自動で添付されます。残り検索上限は${webSearchRemaining}回です。検索結果を確認し、検索前の暫定判断を出力に残さないでください。` : ""}reasonは200文字以内、next_instructionは300文字以内で、箇条書きや長い前置きを避けてください。必ずJSONオブジェクトだけを返してください。形式は {"decision":"continue または finish","reason":"判定理由","next_instruction":"継続時に次に検討すべき具体的な論点。終了時は空文字"} です。`,
     },
     {
       role: "user" as const,
-      content: `お題: ${config.topic}\n議論の目的: ${config.objective || "多角的に検討し、実用的な結論へ近づく"}\n完了したラウンド: ${round}\n最小ラウンド: ${config.minRounds}\n最大ラウンド: ${config.maxRounds}\n\n共有された調査結果:\n${evidenceLedger(messages)}\n\n議論:\n${transcript(config, messages)}\n\n継続または終了を判定してください。`,
+      content: `お題: ${config.topic}\n議論の目的: ${config.objective || "多角的に検討し、実用的な結論へ近づく"}${directionLine(direction)}\n完了したラウンド: ${round}\nこの議論サイクルの最小ラウンド: ${config.minRounds}\nこの議論サイクルの最大ラウンド: ${config.maxRounds}\n\n共有された調査結果:\n${evidenceLedger(messages)}\n\n議論:\n${transcript(config, messages)}\n\n追加の切り口がある場合は、その問いに十分答えたかを基準に継続または終了を判定してください。`,
     },
   ];
 }
 
 export function summaryPrompt(config: SessionConfig, messages: DebateMessage[]) {
+  const direction = latestUserDirection(messages);
   return [
     {
       role: "system" as const,
@@ -149,7 +183,7 @@ export function summaryPrompt(config: SessionConfig, messages: DebateMessage[]) 
     },
     {
       role: "user" as const,
-      content: `お題: ${config.topic}\n議論の目的: ${config.objective || "多角的に検討し、実用的な結論へ近づく"}\n\n共有された調査結果:\n${evidenceLedger(messages)}\n\n議論:\n${transcript(config, messages)}\n\n次の見出しを必ず使って整理してください。\n## 結論\n## 一致点\n## 相違点\n## 未解決事項\n## 次のアクション`,
+      content: `お題: ${config.topic}\n議論の目的: ${config.objective || "多角的に検討し、実用的な結論へ近づく"}${directionLine(direction)}\n\n共有された調査結果:\n${evidenceLedger(messages)}\n\n議論:\n${transcript(config, messages)}\n\n${direction ? "以前の結論との違いが分かるように、追加の切り口を反映した今回の結論" : "今回の結論"}を、次の見出しを必ず使って整理してください。\n## 結論\n## 一致点\n## 相違点\n## 未解決事項\n## 次のアクション`,
     },
   ];
 }

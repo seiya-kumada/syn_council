@@ -124,14 +124,53 @@ export function deriveResearchSubjects(topic: string, models: OpenRouterModel[],
 
 export function matchingCatalogModels(subject: string, models: OpenRouterModel[]) {
   const key = normalize(subject);
+  if (key.length < 4) return [];
   return models
-    .filter((model) => normalize(`${modelDisplayName(model)} ${model.id}`).includes(key))
+    .filter((model) => {
+      const fullIdentifiers = [modelDisplayName(model), model.id].map(normalize);
+      const aliases = modelAliases(model).map(normalize);
+      return fullIdentifiers.some((identifier) => identifier === key || key.includes(identifier))
+        || aliases.some((alias) => alias === key || key.includes(alias));
+    })
     .sort((left, right) => {
       const leftPro = /(?:^|-)pro$/i.test(left.id) ? 1 : 0;
       const rightPro = /(?:^|-)pro$/i.test(right.id) ? 1 : 0;
       return leftPro - rightPro || left.id.localeCompare(right.id);
     })
     .slice(0, 8);
+}
+
+export function shouldUseOpenRouterCatalog(subject: string, models: OpenRouterModel[]) {
+  return matchingCatalogModels(subject, models).length > 0;
+}
+
+export function searchReasoningForModel(modelId: string, models: OpenRouterModel[]) {
+  const model = models.find((item) => item.id === modelId);
+  return model?.supportedParameters.includes("reasoning")
+    ? { effort: "low" as const, exclude: true }
+    : undefined;
+}
+
+export function structuredReasoningForModel(modelId: string, models: OpenRouterModel[]) {
+  const model = models.find((item) => item.id === modelId);
+  return model?.supportedParameters.includes("reasoning")
+    ? { effort: "minimal" as const, exclude: true }
+    : undefined;
+}
+
+export function emptyResearchExplanation(
+  finishReason: string | null,
+  nativeFinishReason: string | null,
+  citationCount: number,
+) {
+  const reason = finishReason || nativeFinishReason;
+  if (reason === "length") {
+    return `Web検索と引用元${citationCount}件の取得は完了しましたが、モデルが出力token上限に到達し、表示用の本文を生成できませんでした。追加料金を避けるため自動再検索は行っていません。この項目は未確認として扱います。`;
+  }
+  if (reason === "content_filter") {
+    return "Web検索は実行されましたが、コンテンツフィルターにより表示用の本文を取得できませんでした。この項目は未確認として扱います。";
+  }
+  return `Web検索は実行されましたが、モデルから表示用の本文を取得できませんでした${reason ? `（終了理由: ${reason}）` : ""}。追加料金を避けるため自動再検索は行っていません。この項目は未確認として扱います。`;
 }
 
 function perMillion(price: string | null) {
