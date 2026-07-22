@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { getHardStopReason, normalizeSessionConfig, otherSpeaker, parseModeratorDecision, terminationLabels } from "../src/lib/debate";
+import { getHardStopReason, normalizeSessionConfig, otherSpeaker, parseModeratorDecision, summaryMaxTokens, terminationLabels } from "../src/lib/debate";
 import type { SessionRecord } from "../src/lib/types";
 
 const valid = {
@@ -19,10 +19,22 @@ const valid = {
 
 test("セッション設定を正規化し、ユーザー指定の先攻を保持する", () => {
   const config = normalizeSessionConfig(valid);
+  assert.equal(config.mode, "economy");
   assert.equal(config.firstSpeaker, "b");
   assert.equal(otherSpeaker(config.firstSpeaker), "a");
   assert.equal(config.agentA.webSearchEnabled, false);
   assert.equal(config.agentA.maxWebSearches, 3);
+});
+
+test("詳細モードを明示した場合だけ詳細進行を使用する", () => {
+  assert.equal(normalizeSessionConfig({ ...valid, mode: "thorough" }).mode, "thorough");
+});
+
+test("低コストモードはラウンド数と1発言tokenを安全値へ制限する", () => {
+  const config = normalizeSessionConfig({ ...valid, maxRounds: 10, maxTokens: 4000 });
+  assert.equal(config.maxRounds, 2);
+  assert.equal(config.maxTokens, 1000);
+  assert.equal(summaryMaxTokens(config), 2400);
 });
 
 test("AIごとのWeb検索設定を正規化する", () => {
@@ -43,7 +55,7 @@ test("必須のモデルが欠けている設定を拒否する", () => {
 });
 
 test("最小ラウンドが最大ラウンドを超える設定を拒否する", () => {
-  assert.throws(() => normalizeSessionConfig({ ...valid, minRounds: 11 }), /最大ラウンド数以下/);
+  assert.throws(() => normalizeSessionConfig({ ...valid, mode: "thorough", minRounds: 11 }), /最大ラウンド数以下/);
 });
 
 test("コードフェンス付きの司会JSONを解釈する", () => {

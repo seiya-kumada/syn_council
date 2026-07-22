@@ -9,7 +9,7 @@ import {
   setCompletedRounds,
 } from "./db";
 import { estimateChatCost } from "./budget";
-import { getHardStopReason, otherSpeaker, parseModeratorDecision } from "./debate";
+import { getHardStopReason, otherSpeaker, parseModeratorDecision, summaryMaxTokens } from "./debate";
 import { completeChat, fetchModels, OpenRouterError, streamChat } from "./openrouter";
 import {
   debatePrompt,
@@ -49,6 +49,17 @@ export type DebateEvent =
 type Emit = (event: DebateEvent) => void;
 type AiSpeaker = "a" | "b" | "moderator";
 
+const ECONOMY_TOKENS = {
+  researchPlan: 500,
+  searchDecision: 320,
+  research: 900,
+  firstDebate: 1000,
+  rebuttal: 700,
+  moderatorDecision: 360,
+} as const;
+
+class IncompleteSummaryError extends Error {}
+
 function usedSearches(messages: DebateMessage[], speaker: AiSpeaker, cycle: number) {
   return messages
     .filter((message) => message.speaker === speaker && message.cycle === cycle)
@@ -58,14 +69,18 @@ function usedSearches(messages: DebateMessage[], speaker: AiSpeaker, cycle: numb
 function remainingSearches(session: SessionRecord, speaker: AiSpeaker) {
   const messages = session.messages ?? [];
   if (speaker === "a") {
-    return session.config.agentA.webSearchEnabled
-      ? Math.max(0, session.config.agentA.maxWebSearches - usedSearches(messages, "a", session.cycleNumber))
-      : 0;
+    if (!session.config.agentA.webSearchEnabled) return 0;
+    const used = usedSearches(messages, "a", session.cycleNumber);
+    return session.config.mode === "economy"
+      ? (used === 0 ? 1 : 0)
+      : Math.max(0, session.config.agentA.maxWebSearches - used);
   }
   if (speaker === "b") {
-    return session.config.agentB.webSearchEnabled
-      ? Math.max(0, session.config.agentB.maxWebSearches - usedSearches(messages, "b", session.cycleNumber))
-      : 0;
+    if (!session.config.agentB.webSearchEnabled) return 0;
+    const used = usedSearches(messages, "b", session.cycleNumber);
+    return session.config.mode === "economy"
+      ? (used === 0 ? 1 : 0)
+      : Math.max(0, session.config.agentB.maxWebSearches - used);
   }
   return session.config.moderatorWebSearchEnabled
     ? Math.max(0, session.config.moderatorMaxWebSearches - usedSearches(messages, "moderator", session.cycleNumber))
@@ -88,12 +103,20 @@ function ensureBudget(
   maxTokens: number,
   models: OpenRouterModel[],
   webSearch = false,
+  allowSummaryReserve = false,
 ) {
   const estimate = estimateChatCost({ modelId, messages, maxTokens, models, webSearch });
   const cycleCost = Math.max(0, session.usage.costUsd - session.cycleStartCostUsd);
   const remaining = Math.max(0, session.config.maxCostUsd - cycleCost);
-  if (estimate > remaining) {
-    throw new BudgetLimitError(`${stage}を開始するには約$${estimate.toFixed(3)}必要ですが、料金上限までの残額は$${remaining.toFixed(3)}です。上限超過を防ぐため、APIを呼び出す前に停止しました。`);
+  const summaryReserve = session.config.mode === "economy" && !allowSummaryReserve
+    ? session.config.maxCostUsd * 0.2
+    : 0;
+  const spendable = Math.max(0, remaining - summaryReserve);
+  if (estimate > spendable) {
+    const reserveText = summaryReserve > 0
+      ? ` 最終要約用に$${summaryReserve.toFixed(3)}を確保しています。`
+      : "";
+    throw new BudgetLimitError(`${stage}を開始するには約$${estimate.toFixed(3)}必要ですが、この処理に使える残額は$${spendable.toFixed(3)}です。${reserveText}上限超過を防ぐため、APIを呼び出す前に探索を終了します。`);
   }
 }
 
@@ -113,7 +136,9 @@ async function runTargetedResearch(
   const catalogText = useCatalog ? catalogEvidence(item.entity, models) : null;
   const catalogSources = useCatalog ? catalogCitations(item.entity, models) : [];
   const researchMessages = researchSubjectPrompt(session.config, item.entity, item.question, catalogText, direction);
-  const researchMaxTokens = Math.min(Math.max(session.config.maxTokens * 2, 1800), 3000);
+  const researchMaxTokens = session.config.mode === "economy"
+    ? Math.min(session.config.maxTokens, ECONOMY_TOKENS.research)
+    : Math.min(Math.max(session.config.maxTokens * 2, 1800), 3000);
   ensureBudget(session, `「${item.question}」のWeb検索`, model, researchMessages, researchMaxTokens, models, true);
   emit({ type: "message_start", speaker, kind: "research", cycle: session.cycleNumber, round });
   let result;
@@ -128,7 +153,7 @@ async function runTargetedResearch(
     });
   } catch (error) {
     if (error instanceof OpenRouterError) {
-      throw new OpenRouterError(`「${item.question}」のWeb検索中: ${error.message}`, error.status, error.code);
+      throw new OpenRouterError(`「${item.question}」のWeb検索中: ${error.message}`, error.status, error.code, error.attempts);
     }
     throw error;
   }
@@ -155,7 +180,10 @@ async function runTargetedResearch(
 async function runPreflightResearch(sessionId: string, signal: AbortSignal, emit: Emit) {
   const session = currentOrThrow(sessionId);
   if ((session.messages ?? []).some((message) => message.kind === "research_plan" && message.cycle === session.cycleNumber)) return;
-  const moderatorRemaining = remainingSearches(session, "moderator");
+  const moderatorRemaining = Math.min(
+    remainingSearches(session, "moderator"),
+    session.config.mode === "economy" ? 3 : Number.POSITIVE_INFINITY,
+  );
   if (moderatorRemaining <= 0) return;
 
   const models = await fetchModels();
@@ -163,15 +191,17 @@ async function runPreflightResearch(sessionId: string, signal: AbortSignal, emit
   const existingResearchKeys = [...coveredResearchKeys(session.messages ?? [])];
   const catalogHints = catalogSubjectsForTopic(`${session.config.topic} ${direction}`, models);
   const planMessages = researchPlanPrompt(session.config, moderatorRemaining, catalogHints.join("、"), direction, existingResearchKeys);
-  ensureBudget(session, "司会の調査計画", session.config.moderatorModel, planMessages, 1600, models);
+  const planMaxTokens = session.config.mode === "economy" ? ECONOMY_TOKENS.researchPlan : 1600;
+  ensureBudget(session, "司会の調査計画", session.config.moderatorModel, planMessages, planMaxTokens, models);
   emit({ type: "message_start", speaker: "moderator", kind: "research_plan", cycle: session.cycleNumber, round: session.cycleStartRound });
   const planResult = await completeChat({
     model: session.config.moderatorModel,
     messages: planMessages,
-    maxTokens: 1600,
+    maxTokens: planMaxTokens,
     jsonMode: true,
     signal,
     reasoning: structuredReasoningForModel(session.config.moderatorModel, models),
+    strictMaxTokens: session.config.mode === "economy",
   });
   let plan: ResearchPlanItem[];
   try {
@@ -218,7 +248,7 @@ function readableExecutionError(error: unknown, stage: string) {
   if (error instanceof BudgetLimitError) return error.message;
   if (error instanceof OpenRouterError) {
     if (error.code === "connection") {
-      return `${stage}中にOpenRouterとの通信が切断されました。1回自動再試行しましたが復旧できなかったため停止しました。完了済みの調査・発言は保存されています。詳細: ${error.message}`;
+      return `${stage}中にOpenRouterとの通信が切断されました。${error.attempts}回試行しましたが復旧できなかったため停止しました。完了済みの調査・発言は保存され、「途中から再開」で再利用できます。詳細: ${error.message}`;
     }
     if (error.code === "timeout") {
       return `${stage}中にOpenRouterが120秒以内に応答しなかったため停止しました。完了済みの調査・発言は保存されています。`;
@@ -249,15 +279,16 @@ async function generateSummary(sessionId: string, signal: AbortSignal, emit: Emi
   const session = currentOrThrow(sessionId);
   const round = session.completedRounds;
   const messages = summaryPrompt(session.config, session.messages ?? []);
-  const maxTokens = Math.min(Math.max(session.config.maxTokens, 1200), 2000);
+  const maxTokens = summaryMaxTokens(session.config);
   const models = await fetchModels();
-  ensureBudget(session, "最終要約の生成", session.config.moderatorModel, messages, maxTokens, models);
+  ensureBudget(session, "最終要約の生成", session.config.moderatorModel, messages, maxTokens, models, false, true);
   emit({ type: "message_start", speaker: "moderator", kind: "summary", cycle: session.cycleNumber, round });
   const result = await streamChat({
     model: session.config.moderatorModel,
     messages,
     maxTokens,
     signal,
+    reasoning: structuredReasoningForModel(session.config.moderatorModel, models),
   }, (text) => emit({ type: "message_delta", text }));
   const message = addMessage({
     sessionId,
@@ -271,8 +302,11 @@ async function generateSummary(sessionId: string, signal: AbortSignal, emit: Emi
     nativeFinishReason: result.nativeFinishReason,
     usage: result.usage,
   });
-  saveFinalSummary(sessionId, result.content);
   emit({ type: "message_complete", message, session: currentOrThrow(sessionId) });
+  if (result.finishReason === "length" || result.nativeFinishReason === "length" || result.nativeFinishReason === "MAX_TOKENS") {
+    throw new IncompleteSummaryError("最終要約が出力token上限に達したため、未完了の本文を最終結果として確定しませんでした。「要約を生成」から再試行できます。");
+  }
+  saveFinalSummary(sessionId, result.content);
 }
 
 export async function runDebate(sessionId: string, signal: AbortSignal, emit: Emit) {
@@ -286,6 +320,7 @@ export async function runDebate(sessionId: string, signal: AbortSignal, emit: Em
   let termination: TerminationReason | null = null;
   let errorMessage = "";
   let activeStage = "セッションの準備";
+  let summaryAttempted = false;
 
   try {
     let session = currentOrThrow(sessionId);
@@ -306,49 +341,76 @@ export async function runDebate(sessionId: string, signal: AbortSignal, emit: Em
         termination = getHardStopReason(session);
         if (termination && termination !== "max_rounds") break;
         const agent = speaker === "a" ? session.config.agentA : session.config.agentB;
+        const existingDebate = (session.messages ?? []).some((message) =>
+          message.cycle === session.cycleNumber &&
+          message.round === round &&
+          message.speaker === speaker &&
+          message.kind === "debate",
+        );
+        if (existingDebate) continue;
         const webSearchRemaining = remainingSearches(session, speaker);
         const models = await fetchModels();
+        const supportModel = session.config.mode === "economy"
+          ? session.config.moderatorModel
+          : agent.model;
         let verificationNote = webSearchRemaining > 0
           ? "共有証拠を確認し、追加検索は不要と判断"
-          : "検索上限がないため、共有証拠にない外部事実は未確認として扱う";
+          : "検索枠がないため、共有証拠にない外部事実は未確認として扱う";
 
         if (webSearchRemaining > 0) {
-          activeStage = `${agent.name}の発言前ファクトチェック`;
-          const decisionMessages = speakerSearchDecisionPrompt(session.config, session.messages ?? [], speaker, round, webSearchRemaining);
-          ensureBudget(session, activeStage, agent.model, decisionMessages, 1200, models);
-          const decisionResult = await completeChat({
-            model: agent.model,
-            messages: decisionMessages,
-            maxTokens: 1200,
-            jsonMode: true,
-            signal,
-            reasoning: structuredReasoningForModel(agent.model, models),
-          });
-          addMessage({
-            sessionId,
-            round,
-            speaker,
-            kind: "research_decision",
-            content: decisionResult.content || "検索要否の応答が空だったため、安全側の代替判定を使用しました。",
-            model: agent.model,
-            generationId: decisionResult.generationId,
-            finishReason: decisionResult.finishReason,
-            nativeFinishReason: decisionResult.nativeFinishReason,
-            usage: decisionResult.usage,
-          });
-          session = currentOrThrow(sessionId);
+          const previousDecision = [...(session.messages ?? [])].reverse().find((message) =>
+            message.cycle === session.cycleNumber &&
+            message.round === round &&
+            message.speaker === speaker &&
+            message.kind === "research_decision",
+          );
           let searchDecision;
-          try {
-            searchDecision = parseSpeakerSearchDecision(decisionResult.content);
-          } catch {
-            const today = new Date().toISOString().slice(0, 10);
-            searchDecision = {
-              searchNeeded: true,
-              researchKey: normalizeResearchKey(`${session.config.topic}|発言前の事実確認|${today}`),
-              entity: session.config.topic,
-              question: `このお題について、次の発言に必要な最新の事実は何か。`,
-              reason: "検索要否の判定を解析できなかったため、安全側で確認する",
-            };
+          if (previousDecision) {
+            try {
+              searchDecision = parseSpeakerSearchDecision(previousDecision.content);
+              verificationNote = "通信失敗前の検索要否判定を再利用";
+            } catch {
+              verificationNote = "通信失敗前の判定を再利用できないため、共有証拠だけを使用";
+            }
+          }
+          if (!searchDecision) {
+            activeStage = `${agent.name}の発言前ファクトチェック`;
+            const decisionMessages = speakerSearchDecisionPrompt(session.config, session.messages ?? [], speaker, round, webSearchRemaining);
+            const decisionMaxTokens = session.config.mode === "economy" ? ECONOMY_TOKENS.searchDecision : 1200;
+            ensureBudget(session, activeStage, supportModel, decisionMessages, decisionMaxTokens, models);
+            const decisionResult = await completeChat({
+              model: supportModel,
+              messages: decisionMessages,
+              maxTokens: decisionMaxTokens,
+              jsonMode: true,
+              signal,
+              reasoning: structuredReasoningForModel(supportModel, models),
+              strictMaxTokens: session.config.mode === "economy",
+            });
+            addMessage({
+              sessionId,
+              round,
+              speaker,
+              kind: "research_decision",
+              content: decisionResult.content || "検索要否の応答が空だったため、共有証拠だけを使用します。",
+              model: supportModel,
+              generationId: decisionResult.generationId,
+              finishReason: decisionResult.finishReason,
+              nativeFinishReason: decisionResult.nativeFinishReason,
+              usage: decisionResult.usage,
+            });
+            session = currentOrThrow(sessionId);
+            try {
+              searchDecision = parseSpeakerSearchDecision(decisionResult.content);
+            } catch {
+              searchDecision = {
+                searchNeeded: false,
+                researchKey: "",
+                entity: "",
+                question: "",
+                reason: "検索要否を解析できなかったため、追加料金を避けて共有証拠だけを使用する",
+              };
+            }
           }
 
           if (searchDecision.searchNeeded) {
@@ -360,7 +422,7 @@ export async function runDebate(sessionId: string, signal: AbortSignal, emit: Em
             if (keys.has(researchKey)) {
               verificationNote = `証拠キー「${researchKey}」は確認済みのため、重複検索を省略`;
             } else {
-              const research = await runTargetedResearch(sessionId, speaker, agent.model, {
+              const research = await runTargetedResearch(sessionId, speaker, supportModel, {
                 researchKey,
                 entity,
                 question,
@@ -378,13 +440,16 @@ export async function runDebate(sessionId: string, signal: AbortSignal, emit: Em
 
         activeStage = `${agent.name}の発言生成`;
         const debateMessages = debatePrompt(session.config, session.messages ?? [], speaker, round, 0, verificationNote);
-        ensureBudget(session, activeStage, agent.model, debateMessages, session.config.maxTokens, models);
+        const debateMaxTokens = session.config.mode === "economy"
+          ? Math.min(session.config.maxTokens, round === session.cycleStartRound + 1 ? ECONOMY_TOKENS.firstDebate : ECONOMY_TOKENS.rebuttal)
+          : session.config.maxTokens;
+        ensureBudget(session, activeStage, agent.model, debateMessages, debateMaxTokens, models);
         activePartial = { speaker, kind: "debate", round, model: agent.model, content: "" };
         emit({ type: "message_start", speaker, kind: "debate", cycle: session.cycleNumber, round });
         const result = await streamChat({
           model: agent.model,
           messages: debateMessages,
-          maxTokens: session.config.maxTokens,
+          maxTokens: debateMaxTokens,
           signal,
         }, (text) => {
           if (activePartial) activePartial.content += text;
@@ -416,15 +481,17 @@ export async function runDebate(sessionId: string, signal: AbortSignal, emit: Em
       activeStage = "司会の継続・終了判定";
       const moderatorModels = await fetchModels();
       const moderatorMessages = moderatorPrompt(session.config, session.messages ?? [], round, 0);
-      ensureBudget(session, activeStage, session.config.moderatorModel, moderatorMessages, 1800, moderatorModels);
+      const moderatorMaxTokens = session.config.mode === "economy" ? ECONOMY_TOKENS.moderatorDecision : 1800;
+      ensureBudget(session, activeStage, session.config.moderatorModel, moderatorMessages, moderatorMaxTokens, moderatorModels);
       emit({ type: "message_start", speaker: "moderator", kind: "moderator_decision", cycle: session.cycleNumber, round });
       const moderatorResult = await completeChat({
         model: session.config.moderatorModel,
         messages: moderatorMessages,
-        maxTokens: 1800,
+        maxTokens: moderatorMaxTokens,
         jsonMode: true,
         signal,
         reasoning: structuredReasoningForModel(session.config.moderatorModel, moderatorModels),
+        strictMaxTokens: session.config.mode === "economy",
       });
       let decision;
       try {
@@ -494,13 +561,14 @@ export async function runDebate(sessionId: string, signal: AbortSignal, emit: Em
     session = currentOrThrow(sessionId);
     const elapsed = session.startedAt ? Date.now() - new Date(session.startedAt).getTime() : 0;
     const summaryAllowed =
-      (termination === "moderator_finished" || termination === "max_rounds") &&
+      (termination === "moderator_finished" || termination === "max_rounds" || termination === "cost_limit") &&
       session.usage.costUsd - session.cycleStartCostUsd < session.config.maxCostUsd &&
       elapsed < session.config.maxDurationMinutes * 60_000 &&
       !session.stopRequested;
     if (summaryAllowed) {
       try {
         activeStage = "最終要約の生成";
+        summaryAttempted = true;
         await generateSummary(sessionId, signal, emit);
       } catch (error) {
         if (error instanceof OpenRouterError && error.code === "aborted") {
@@ -539,6 +607,18 @@ export async function runDebate(sessionId: string, signal: AbortSignal, emit: Em
     emit({ type: "error", message: errorMessage });
   }
 
+  if (termination === "cost_limit" && !summaryAttempted && !signal.aborted) {
+    try {
+      activeStage = "確保済み予算による最終要約の生成";
+      summaryAttempted = true;
+      await generateSummary(sessionId, signal, emit);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : "不明なエラー";
+      errorMessage = `${errorMessage} 最終要約も生成できませんでした: ${detail}`.trim();
+      emit({ type: "error", message: errorMessage });
+    }
+  }
+
   termination ??= "api_error";
   const beforeFinish = currentOrThrow(sessionId);
   const final = finishSession(
@@ -556,13 +636,15 @@ export async function regenerateSummary(sessionId: string) {
     throw new Error("終了済みセッションだけ要約できます。");
   }
   const messages = summaryPrompt(session.config, session.messages ?? listMessages(sessionId));
-  const maxTokens = Math.min(Math.max(session.config.maxTokens, 1200), 2000);
+  const maxTokens = summaryMaxTokens(session.config);
   const models = await fetchModels();
-  ensureBudget(session, "最終要約の生成", session.config.moderatorModel, messages, maxTokens, models);
+  ensureBudget(session, "最終要約の生成", session.config.moderatorModel, messages, maxTokens, models, false, true);
   const result = await completeChat({
     model: session.config.moderatorModel,
     messages,
     maxTokens,
+    reasoning: structuredReasoningForModel(session.config.moderatorModel, models),
+    strictMaxTokens: session.config.mode === "economy",
   });
   const message = addMessage({
     sessionId,
@@ -576,6 +658,9 @@ export async function regenerateSummary(sessionId: string) {
     nativeFinishReason: result.nativeFinishReason,
     usage: result.usage,
   });
+  if (result.finishReason === "length" || result.nativeFinishReason === "length" || result.nativeFinishReason === "MAX_TOKENS") {
+    throw new IncompleteSummaryError("最終要約が再び出力token上限に達しました。途中の本文は履歴へ保存しましたが、最終結果としては確定していません。");
+  }
   saveFinalSummary(sessionId, result.content);
   return { message, session: currentOrThrow(sessionId) };
 }

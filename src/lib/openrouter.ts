@@ -13,6 +13,7 @@ export class OpenRouterError extends Error {
     message: string,
     public readonly status?: number,
     public readonly code: "api" | "connection" | "timeout" | "aborted" = "api",
+    public readonly attempts = 1,
   ) {
     super(message);
   }
@@ -183,6 +184,7 @@ interface ChatInput {
   jsonMode?: boolean;
   webSearch?: { remainingRequests: number };
   reasoning?: { effort: "low" | "minimal"; exclude: boolean };
+  strictMaxTokens?: boolean;
 }
 
 interface ChatResult {
@@ -265,8 +267,10 @@ export async function completeChat(input: ChatInput): Promise<ChatResult> {
       const currentUsage = usageFrom(body.usage, input.webSearch ? 1 : undefined);
       accumulatedUsage = mergeUsage(accumulatedUsage, currentUsage);
       const citations = citationsFrom(choice.annotations);
-      if (!content && !input.webSearch && attempt < 2) {
-        maxTokens = Math.min(8000, Math.max(maxTokens + 600, maxTokens * 2));
+      if (!content && !input.webSearch && attempt < (input.strictMaxTokens ? 1 : 2)) {
+        if (!input.strictMaxTokens) {
+          maxTokens = Math.min(8000, Math.max(maxTokens + 600, maxTokens * 2));
+        }
         continue;
       }
       return {
@@ -280,22 +284,25 @@ export async function completeChat(input: ChatInput): Promise<ChatResult> {
       };
     } catch (error) {
       const normalized = asOpenRouterError(error, input.signal);
-      if (normalized.status && normalized.status < 500 && normalized.status !== 429) throw normalized;
+      if (normalized.status && normalized.status < 500 && normalized.status !== 429) {
+        throw new OpenRouterError(normalized.message, normalized.status, normalized.code, attempt + 1);
+      }
       const retryConnection = normalized.code === "connection" && attempt < (input.webSearch ? 1 : 2);
       const retryApi = !input.webSearch && normalized.code === "api" && attempt < 2;
       if ((retryConnection || retryApi) && !input.signal?.aborted) {
         await retryDelay(attempt, input.signal);
         continue;
       }
-      throw normalized;
+      throw new OpenRouterError(normalized.message, normalized.status, normalized.code, attempt + 1);
     }
   }
-  throw new OpenRouterError("OpenRouter APIとの通信に3回失敗しました。");
+  throw new OpenRouterError("OpenRouter APIとの通信に3回失敗しました。", undefined, "connection", 3);
 }
 
 export async function streamChat(
   input: ChatInput,
   onDelta: (text: string) => void | Promise<void>,
+  streamAttempt = 0,
 ): Promise<ChatResult> {
   let response: Response | null = null;
   for (let attempt = 0; attempt < 3; attempt += 1) {
@@ -324,17 +331,19 @@ export async function streamChat(
       throw new OpenRouterError(message, response.status);
     } catch (error) {
       const normalized = asOpenRouterError(error, input.signal);
-      if (normalized.status && normalized.status < 500 && normalized.status !== 429) throw normalized;
+      if (normalized.status && normalized.status < 500 && normalized.status !== 429) {
+        throw new OpenRouterError(normalized.message, normalized.status, normalized.code, attempt + 1);
+      }
       const retryConnection = normalized.code === "connection" && attempt < (input.webSearch ? 1 : 2);
       const retryApi = !input.webSearch && normalized.code === "api" && attempt < 2;
       if ((retryConnection || retryApi) && !input.signal?.aborted) {
         await retryDelay(attempt, input.signal);
         continue;
       }
-      throw normalized;
+      throw new OpenRouterError(normalized.message, normalized.status, normalized.code, attempt + 1);
     }
   }
-  if (!response) throw new OpenRouterError("OpenRouter APIとの通信に3回失敗しました。");
+  if (!response) throw new OpenRouterError("OpenRouter APIとの通信に3回失敗しました。", undefined, "connection", 3);
   if (!response.body) throw new OpenRouterError("OpenRouterからストリームが返されませんでした。");
 
   const generationId = response.headers.get("X-Generation-Id");
@@ -389,7 +398,12 @@ export async function streamChat(
       if (done) break;
     }
   } catch (error) {
-    normalizeFetchError(error, input.signal);
+    const normalized = asOpenRouterError(error, input.signal);
+    if (normalized.code === "connection" && !content.trim() && streamAttempt < 2 && !input.signal?.aborted) {
+      await retryDelay(streamAttempt, input.signal);
+      return streamChat(input, onDelta, streamAttempt + 1);
+    }
+    throw new OpenRouterError(normalized.message, normalized.status, normalized.code, streamAttempt + 1);
   } finally {
     reader.releaseLock();
   }

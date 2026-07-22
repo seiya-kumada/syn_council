@@ -36,8 +36,10 @@ export function normalizeSessionConfig(input: unknown): SessionConfig {
   const rawB = source.agentB && typeof source.agentB === "object"
     ? (source.agentB as Record<string, unknown>)
     : {};
+  const mode = source.mode === "thorough" ? "thorough" : "economy";
 
   const config: SessionConfig = {
+    mode,
     topic: asText(source.topic),
     objective: asText(source.objective),
     firstSpeaker: source.firstSpeaker === "b" ? "b" : "a",
@@ -58,9 +60,9 @@ export function normalizeSessionConfig(input: unknown): SessionConfig {
     moderatorModel: asText(source.moderatorModel),
     moderatorWebSearchEnabled: source.moderatorWebSearchEnabled === true,
     moderatorMaxWebSearches: asInt(source.moderatorMaxWebSearches, 2, 1, 20),
-    minRounds: asInt(source.minRounds, 2, 1, 20),
-    maxRounds: asInt(source.maxRounds, 10, 1, 50),
-    maxTokens: asInt(source.maxTokens, 1000, 100, 8000),
+    minRounds: asInt(source.minRounds, mode === "economy" ? 1 : 2, 1, mode === "economy" ? 2 : 20),
+    maxRounds: asInt(source.maxRounds, mode === "economy" ? 2 : 10, 1, mode === "economy" ? 2 : 50),
+    maxTokens: asInt(source.maxTokens, 1000, 100, mode === "economy" ? 1000 : 8000),
     maxCostUsd: asNumber(source.maxCostUsd, 1, 0.01, 1000),
     maxDurationMinutes: asInt(source.maxDurationMinutes, 30, 1, 240),
   };
@@ -101,6 +103,12 @@ export function parseModeratorDecision(content: string, finishReason: string | n
 
 export function otherSpeaker(speaker: SpeakerKey): SpeakerKey {
   return speaker === "a" ? "b" : "a";
+}
+
+export function summaryMaxTokens(config: SessionConfig) {
+  return config.mode === "economy"
+    ? 2400
+    : Math.min(Math.max(config.maxTokens, 1200), 3000);
 }
 
 export function getHardStopReason(

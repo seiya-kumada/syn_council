@@ -426,6 +426,27 @@ export function prepareContinuation(id: string, direction: string) {
   return getSession(id, true)!;
 }
 
+export function prepareRetry(id: string) {
+  const current = getSession(id);
+  if (!current) throw new Error("セッションが見つかりません。");
+  const retryable = new Set<TerminationReason>([
+    "connection_error",
+    "request_timeout",
+    "api_error",
+    "app_interrupted",
+  ]);
+  if (!current.terminationReason || !retryable.has(current.terminationReason)) {
+    throw new Error("この停止理由では途中から再開できません。");
+  }
+  const result = getDb().prepare(`UPDATE sessions SET
+      status = 'ready', termination_reason = NULL, error_message = NULL,
+      stop_requested = 0, started_at = NULL, finished_at = NULL
+    WHERE id = ? AND status IN ('error', 'interrupted')`)
+    .run(id);
+  if (result.changes !== 1) throw new Error("このセッションは途中から再開できません。");
+  return getSession(id, true)!;
+}
+
 export function deleteSession(id: string) {
   const current = getSession(id);
   if (!current) return false;

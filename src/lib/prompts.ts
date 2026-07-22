@@ -1,39 +1,68 @@
 import type { DebateMessage, ModeratorDecision, SessionConfig, SpeakerKey } from "./types";
 
-function sources(message: DebateMessage) {
-  if (!message.citations.length) return "";
-  return `\n参照元:\n${message.citations
-    .map((citation, index) => `- [出典${index + 1}] ${citation.title}: ${citation.url}`)
-    .join("\n")}`;
+function clip(text: string, maxChars: number) {
+  if (text.length <= maxChars) return text;
+  return `${text.slice(0, Math.max(0, maxChars - 18)).trimEnd()}\n…（以降省略）`;
 }
 
-export function evidenceLedger(messages: DebateMessage[]) {
-  const evidence = messages.filter((message) => message.kind === "research" || message.citations.length > 0);
+function sources(message: DebateMessage, maxSources = 4) {
+  if (!message.citations.length) return "";
+  return `\n参照元:\n${message.citations.slice(0, maxSources)
+    .map((citation, index) => `- [出典${index + 1}] ${citation.title}: ${citation.url}`)
+    .join("\n")}${message.citations.length > maxSources ? `\n- ほか${message.citations.length - maxSources}件` : ""}`;
+}
+
+type EvidenceOptions = { maxItems?: number; itemChars?: number; totalChars?: number; maxSources?: number };
+
+export function evidenceLedger(messages: DebateMessage[], options: EvidenceOptions = {}) {
+  const maxItems = options.maxItems ?? 8;
+  const itemChars = options.itemChars ?? 2400;
+  const totalChars = options.totalChars ?? 12000;
+  const maxSources = options.maxSources ?? 4;
+  const allEvidence = messages.filter((message) => message.kind === "research" || message.citations.length > 0);
+  const evidence = allEvidence.slice(-maxItems);
   if (!evidence.length) return "（共有された調査結果はありません）";
-  return evidence.map((message) => {
+  const text = evidence.map((message) => {
     const label = message.kind === "research" ? "事前調査" : `ラウンド${message.round}の検証結果`;
     const researchMeta = message.kind === "research"
       ? `\n証拠キー: ${message.researchKey || "未設定"}\n検証質問: ${message.researchQuestion || "未設定"}`
       : "";
-    return `[${label}]${researchMeta}\n${message.content}${sources(message)}`;
+    return `[${label}]${researchMeta}\n${clip(message.content, itemChars)}${sources(message, maxSources)}`;
   }).join("\n\n");
+  const omitted = allEvidence.length - evidence.length;
+  return `${omitted > 0 ? `（古い調査${omitted}件は省略）\n\n` : ""}${clip(text, totalChars)}`;
 }
 
-function transcript(config: SessionConfig, messages: DebateMessage[]) {
-  if (!messages.length) return "（まだ発言はありません）";
-  return messages
+type TranscriptOptions = { maxItems?: number; itemChars?: number; totalChars?: number };
+
+function transcript(config: SessionConfig, messages: DebateMessage[], options: TranscriptOptions = {}) {
+  const maxItems = options.maxItems ?? 8;
+  const itemChars = options.itemChars ?? 1800;
+  const totalChars = options.totalChars ?? 10000;
+  const relevant = messages
     .filter((message) => message.kind === "user_direction" || message.kind === "debate" || message.kind === "partial" || message.kind === "summary")
+    .slice(-maxItems);
+  if (!relevant.length) return "（まだ発言はありません）";
+  return clip(relevant
     .map((message) => {
       if (message.kind === "user_direction") {
-        return `[第${message.cycle}部・ユーザーからの追加の切り口]\n${message.content}`;
+        return `[第${message.cycle}部・ユーザーからの追加の切り口]\n${clip(message.content, itemChars)}`;
       }
       if (message.kind === "summary") {
-        return `[第${message.cycle}部・司会の結論]\n${message.content}`;
+        return `[第${message.cycle}部・司会の結論]\n${clip(message.content, itemChars)}`;
       }
       const name = message.speaker === "a" ? config.agentA.name : config.agentB.name;
-      return `[第${message.cycle}部・ラウンド${message.round}・${name}]\n${message.content}${sources(message)}`;
+      return `[第${message.cycle}部・ラウンド${message.round}・${name}]\n${clip(message.content, itemChars)}${sources(message, 2)}`;
     })
-    .join("\n\n");
+    .join("\n\n"), totalChars);
+}
+
+function compactEvidence(messages: DebateMessage[]) {
+  return evidenceLedger(messages, { maxItems: 6, itemChars: 1100, totalChars: 6000, maxSources: 2 });
+}
+
+function compactTranscript(config: SessionConfig, messages: DebateMessage[]) {
+  return transcript(config, messages, { maxItems: 5, itemChars: 1200, totalChars: 5500 });
 }
 
 export function latestUserDirection(messages: DebateMessage[]) {
@@ -115,7 +144,7 @@ questionは160文字以内、reasonは100文字以内にしてください。必
     },
     {
       role: "user" as const,
-      content: `お題: ${config.topic}\n議論の目的: ${config.objective || "多角的に検討し、実用的な結論へ近づく"}${directionLine(direction)}\n役割: ${self.role}\nラウンド: ${round}\n\n共有証拠台帳:\n${evidenceLedger(messages)}\n\nこれまでの議論:\n${transcript(config, messages)}\n\n次の発言前に追加検索が必要か判定してください。`,
+      content: `お題: ${config.topic}\n議論の目的: ${config.objective || "多角的に検討し、実用的な結論へ近づく"}${directionLine(direction)}\n役割: ${self.role}\nラウンド: ${round}\n\n共有証拠台帳（要点のみ）:\n${compactEvidence(messages)}\n\n直近の議論:\n${compactTranscript(config, messages)}\n\n次の発言前に追加検索が必要か判定してください。`,
     },
   ];
 }
@@ -155,7 +184,7 @@ export function debatePrompt(
     },
     {
       role: "user" as const,
-      content: `お題: ${config.topic}\n議論の目的: ${config.objective || "多角的に検討し、実用的な結論へ近づく"}${directionLine(direction)}\n現在のラウンド: ${round}\n司会からの次の論点: ${lastInstruction(messages)}\n発言前の確認結果: ${verificationNote || "共有証拠台帳を使用"}\n\n共有された調査結果:\n${evidenceLedger(messages)}\n\nこれまでの議論:\n${transcript(config, messages)}\n\n過去の結論をそのまま繰り返さず、現在の追加の切り口に答える進展を作ってください。\n「${self.name}」として次の発言をしてください。`,
+      content: `お題: ${config.topic}\n議論の目的: ${config.objective || "多角的に検討し、実用的な結論へ近づく"}${directionLine(direction)}\n現在のラウンド: ${round}\n司会からの次の論点: ${lastInstruction(messages)}\n発言前の確認結果: ${verificationNote || "共有証拠台帳を使用"}\n\n共有された調査結果（要点のみ）:\n${compactEvidence(messages)}\n\n直近の議論:\n${compactTranscript(config, messages)}\n\n過去の結論をそのまま繰り返さず、現在の追加の切り口に答える進展を作ってください。\n「${self.name}」として次の発言をしてください。`,
     },
   ];
 }
@@ -169,7 +198,7 @@ export function moderatorPrompt(config: SessionConfig, messages: DebateMessage[]
     },
     {
       role: "user" as const,
-      content: `お題: ${config.topic}\n議論の目的: ${config.objective || "多角的に検討し、実用的な結論へ近づく"}${directionLine(direction)}\n完了したラウンド: ${round}\nこの議論サイクルの最小ラウンド: ${config.minRounds}\nこの議論サイクルの最大ラウンド: ${config.maxRounds}\n\n共有された調査結果:\n${evidenceLedger(messages)}\n\n議論:\n${transcript(config, messages)}\n\n追加の切り口がある場合は、その問いに十分答えたかを基準に継続または終了を判定してください。`,
+      content: `お題: ${config.topic}\n議論の目的: ${config.objective || "多角的に検討し、実用的な結論へ近づく"}${directionLine(direction)}\n完了したラウンド: ${round}\nこの議論サイクルの最小ラウンド: ${config.minRounds}\nこの議論サイクルの最大ラウンド: ${config.maxRounds}\n\n共有された調査結果（要点のみ）:\n${compactEvidence(messages)}\n\n直近の議論:\n${compactTranscript(config, messages)}\n\n追加の切り口がある場合は、その問いに十分答えたかを基準に継続または終了を判定してください。`,
     },
   ];
 }
@@ -183,7 +212,7 @@ export function summaryPrompt(config: SessionConfig, messages: DebateMessage[]) 
     },
     {
       role: "user" as const,
-      content: `お題: ${config.topic}\n議論の目的: ${config.objective || "多角的に検討し、実用的な結論へ近づく"}${directionLine(direction)}\n\n共有された調査結果:\n${evidenceLedger(messages)}\n\n議論:\n${transcript(config, messages)}\n\n${direction ? "以前の結論との違いが分かるように、追加の切り口を反映した今回の結論" : "今回の結論"}を、次の見出しを必ず使って整理してください。\n## 結論\n## 一致点\n## 相違点\n## 未解決事項\n## 次のアクション`,
+      content: `お題: ${config.topic}\n議論の目的: ${config.objective || "多角的に検討し、実用的な結論へ近づく"}${directionLine(direction)}\n\n共有された調査結果（要点のみ）:\n${evidenceLedger(messages, { maxItems: 8, itemChars: 1300, totalChars: 8500, maxSources: 2 })}\n\n議論:\n${transcript(config, messages, { maxItems: 8, itemChars: 1400, totalChars: 8500 })}\n\n${direction ? "以前の結論との違いが分かるように、追加の切り口を反映した今回の結論" : "今回の結論"}を、次の見出しを必ず使って整理してください。結論を先に示し、全体を900〜1000文字以内に収め、各見出しは要点だけを簡潔に記述してください。\n## 結論\n## 一致点\n## 相違点\n## 未解決事項\n## 次のアクション`,
     },
   ];
 }

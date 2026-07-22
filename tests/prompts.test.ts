@@ -11,6 +11,7 @@ import {
 import type { DebateMessage, SessionConfig } from "../src/lib/types";
 
 const config: SessionConfig = {
+  mode: "economy",
   topic: "Model AlphaとModel Betaを比較する",
   objective: "現在の仕様を確認する",
   firstSpeaker: "a",
@@ -119,4 +120,17 @@ test("追加の切り口を調査・発言・司会・結論へ引き継ぐ", ()
   assert.match(moderator[1].content, /追加の切り口がある場合/);
   assert.match(moderator[0].content, /reasonは200文字以内/);
   assert.match(moderator[0].content, /next_instructionは300文字以内/);
+});
+
+test("長い調査履歴は議論役へ渡す前に圧縮する", () => {
+  const manyResearch = Array.from({ length: 10 }, (_, index): DebateMessage => ({
+    ...research,
+    id: index + 10,
+    sequence: index + 10,
+    content: `調査${index}\n${"根拠データ".repeat(1000)}`,
+    researchKey: `対象${index}|確認事項|2026-07-22`,
+  }));
+  const prompt = debatePrompt(config, manyResearch, "a", 1);
+  assert.ok(prompt[1].content.length < 13000, `圧縮後の入力が長すぎます: ${prompt[1].content.length}`);
+  assert.match(prompt[1].content, /古い調査4件は省略/);
 });

@@ -28,6 +28,7 @@ export interface AgentConfig {
 }
 
 export interface SessionConfig {
+  mode: "economy" | "thorough";
   topic: string;
   objective: string;
   firstSpeaker: SpeakerKey;

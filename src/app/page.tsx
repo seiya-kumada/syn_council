@@ -14,6 +14,7 @@ import type {
 } from "@/lib/types";
 
 const defaultConfig: SessionConfig = {
+  mode: "economy",
   topic: "",
   objective: "",
   firstSpeaker: "a",
@@ -32,10 +33,10 @@ const defaultConfig: SessionConfig = {
     maxWebSearches: 3,
   },
   moderatorModel: "",
-  moderatorWebSearchEnabled: false,
-  moderatorMaxWebSearches: 2,
-  minRounds: 2,
-  maxRounds: 10,
+  moderatorWebSearchEnabled: true,
+  moderatorMaxWebSearches: 3,
+  minRounds: 1,
+  maxRounds: 2,
   maxTokens: 1000,
   maxCostUsd: 1,
   maxDurationMinutes: 30,
@@ -351,6 +352,22 @@ function App() {
       setError(reason instanceof Error ? reason.message : "要約を生成できませんでした。");
     } finally {
       setBusySummary(false);
+      try {
+        const data = await jsonFetch<{ session: SessionRecord }>(`/api/sessions/${current.id}`);
+        setCurrent(data.session);
+      } catch { /* エラー表示を優先 */ }
+    }
+  }
+
+  async function retryFromFailure() {
+    if (!current) return;
+    setError("");
+    try {
+      const data = await jsonFetch<{ session: SessionRecord }>(`/api/sessions/${current.id}/retry`, { method: "POST" });
+      setCurrent(data.session);
+      await consumeRun(data.session.id);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "途中から再開できませんでした。");
     }
   }
 
@@ -396,6 +413,18 @@ function App() {
           <div className="panel-heading"><div><p className="eyebrow">SESSION SETUP</p><h2>議論を設定</h2></div><span className="model-count">{models.length} models</span></div>
           {modelsError && <div className="alert alert-error">{modelsError}<Button variant="ghost" onClick={() => void loadModels()}>再取得</Button></div>}
           <form onSubmit={start} className="config-form">
+            <Field label="進行モード">
+              <select className="input" value={config.mode} onChange={(event) => {
+                const mode = event.target.value === "thorough" ? "thorough" : "economy";
+                setConfig((currentConfig) => mode === "economy"
+                  ? { ...currentConfig, mode, minRounds: Math.min(currentConfig.minRounds, 1), maxRounds: Math.min(currentConfig.maxRounds, 2), maxTokens: Math.min(currentConfig.maxTokens, 1000) }
+                  : { ...currentConfig, mode });
+              }} disabled={running}>
+                <option value="economy">低コスト（推奨）</option>
+                <option value="thorough">詳細</option>
+              </select>
+            </Field>
+            <p className="cost-note">低コストモードでは検索を司会モデルへ集約し、議論役へ渡す履歴と用途別token数を圧縮します。</p>
             <Field label="お題">
               <Textarea rows={3} value={config.topic} onChange={(event) => setConfig({ ...config, topic: event.target.value })} placeholder="議論してほしい問いを入力" required disabled={running} />
             </Field>
@@ -411,7 +440,9 @@ function App() {
               <Textarea rows={2} value={config.agentA.role} onChange={(event) => updateAgent("agentA", "role", event.target.value)} placeholder="役割・立場" disabled={running} />
               <div className="web-search-control">
                 <label><input type="checkbox" checked={Boolean(config.agentA.webSearchEnabled)} onChange={(event) => updateAgent("agentA", "webSearchEnabled", event.target.checked)} disabled={running} /> Web検索を許可</label>
-                {config.agentA.webSearchEnabled && <label>上限 <Input type="number" min={1} max={20} value={config.agentA.maxWebSearches ?? 3} onChange={(event) => updateAgent("agentA", "maxWebSearches", Number(event.target.value))} disabled={running} /> 回</label>}
+                {config.agentA.webSearchEnabled && (config.mode === "economy"
+                  ? <span>上限 1回</span>
+                  : <label>上限 <Input type="number" min={1} max={20} value={config.agentA.maxWebSearches ?? 3} onChange={(event) => updateAgent("agentA", "maxWebSearches", Number(event.target.value))} disabled={running} /> 回</label>)}
               </div>
             </section>
 
@@ -423,7 +454,9 @@ function App() {
               <Textarea rows={2} value={config.agentB.role} onChange={(event) => updateAgent("agentB", "role", event.target.value)} placeholder="役割・立場" disabled={running} />
               <div className="web-search-control">
                 <label><input type="checkbox" checked={Boolean(config.agentB.webSearchEnabled)} onChange={(event) => updateAgent("agentB", "webSearchEnabled", event.target.checked)} disabled={running} /> Web検索を許可</label>
-                {config.agentB.webSearchEnabled && <label>上限 <Input type="number" min={1} max={20} value={config.agentB.maxWebSearches ?? 3} onChange={(event) => updateAgent("agentB", "maxWebSearches", Number(event.target.value))} disabled={running} /> 回</label>}
+                {config.agentB.webSearchEnabled && (config.mode === "economy"
+                  ? <span>上限 1回</span>
+                  : <label>上限 <Input type="number" min={1} max={20} value={config.agentB.maxWebSearches ?? 3} onChange={(event) => updateAgent("agentB", "maxWebSearches", Number(event.target.value))} disabled={running} /> 回</label>)}
               </div>
             </section>
 
@@ -433,21 +466,23 @@ function App() {
               <small className="price-hint">{modelPrice(modelMap.get(config.moderatorModel))}</small>
               <div className="web-search-control">
                 <label><input type="checkbox" checked={Boolean(config.moderatorWebSearchEnabled)} onChange={(event) => setConfig({ ...config, moderatorWebSearchEnabled: event.target.checked })} disabled={running} /> Web検索を許可</label>
-                {config.moderatorWebSearchEnabled && <label>上限 <Input type="number" min={1} max={20} value={config.moderatorMaxWebSearches ?? 2} onChange={(event) => setConfig({ ...config, moderatorMaxWebSearches: Number(event.target.value) })} disabled={running} /> 回</label>}
+                {config.moderatorWebSearchEnabled && (config.mode === "economy"
+                  ? <span>上限 最大{Math.min(config.moderatorMaxWebSearches ?? 3, 3)}回</span>
+                  : <label>上限 <Input type="number" min={1} max={20} value={config.moderatorMaxWebSearches ?? 2} onChange={(event) => setConfig({ ...config, moderatorMaxWebSearches: Number(event.target.value) })} disabled={running} /> 回</label>)}
               </div>
             </section>
 
             <datalist id="model-list">{models.map((model) => <option key={model.id} value={model.id}>{model.name}</option>)}</datalist>
 
             <div className="limit-grid">
-              <Field label="最小ラウンド"><Input type="number" min={1} max={20} value={config.minRounds} onChange={(event) => setConfig({ ...config, minRounds: Number(event.target.value) })} disabled={running} /></Field>
-              <Field label="最大ラウンド"><Input type="number" min={1} max={50} value={config.maxRounds} onChange={(event) => setConfig({ ...config, maxRounds: Number(event.target.value) })} disabled={running} /></Field>
+              <Field label="最小ラウンド"><Input type="number" min={1} max={config.mode === "economy" ? 2 : 20} value={config.minRounds} onChange={(event) => setConfig({ ...config, minRounds: Number(event.target.value) })} disabled={running} /></Field>
+              <Field label="最大ラウンド"><Input type="number" min={1} max={config.mode === "economy" ? 2 : 50} value={config.maxRounds} onChange={(event) => setConfig({ ...config, maxRounds: Number(event.target.value) })} disabled={running} /></Field>
               <Field label="料金上限 USD"><Input type="number" min="0.01" max="1000" step="0.01" value={config.maxCostUsd} onChange={(event) => setConfig({ ...config, maxCostUsd: Number(event.target.value) })} disabled={running} /></Field>
               <Field label="最大時間（分）"><Input type="number" min={1} max={240} value={config.maxDurationMinutes} onChange={(event) => setConfig({ ...config, maxDurationMinutes: Number(event.target.value) })} disabled={running} /></Field>
-              <Field label="1発言のtoken上限"><Input type="number" min={100} max={8000} step={100} value={config.maxTokens} onChange={(event) => setConfig({ ...config, maxTokens: Number(event.target.value) })} disabled={running} /></Field>
+              <Field label="1発言のtoken上限"><Input type="number" min={100} max={config.mode === "economy" ? 1000 : 8000} step={100} value={config.maxTokens} onChange={(event) => setConfig({ ...config, maxTokens: Number(event.target.value) })} disabled={running} /></Field>
             </div>
-            <p className="cost-note">料金は応答完了後に確定するため、最後の1回で上限を少額超える場合があります。</p>
-            <p className="cost-note">司会が最初に必要な基礎調査を行い、その証拠を共有します。A/Bは不足する事実だけを追加検索します。Exa検索は1回 $0.005です。通信切断時は対象検索を1回だけ自動再試行するため、まれに追加料金が発生します。</p>
+            <p className="cost-note">低コストモードでは料金上限の20%を最終要約用に確保します。料金は応答完了後に確定するため、最後の1回で上限を少額超える場合があります。</p>
+            <p className="cost-note">司会が最初に基礎調査を行います。A/Bが追加確認を求めた場合も、低コストモードでは司会モデルが検索します。Exa検索は1回 $0.005です。</p>
             {running
               ? <Button type="button" variant="danger" onClick={() => void stop()}>強制終了</Button>
               : <Button type="submit" disabled={!models.length}>議論を開始</Button>}
@@ -482,6 +517,9 @@ function App() {
           )}
           {current && !running && current.status !== "ready" && (
             <footer className="conversation-actions">
+              {(current.status === "error" || current.status === "interrupted") && current.terminationReason && ["connection_error", "request_timeout", "api_error", "app_interrupted"].includes(current.terminationReason) && (
+                <Button onClick={() => void retryFromFailure()}>途中から再開</Button>
+              )}
               {!current.finalSummary && <Button variant="secondary" disabled={busySummary} onClick={() => void summarize()}>{busySummary ? "要約中…" : "要約を生成"}</Button>}
               <Button variant="ghost" onClick={() => { setCurrent(null); setConfig({ ...config, topic: "", objective: "" }); }}>新規セッション</Button>
               <Button variant="ghost" onClick={() => void remove()}>履歴を削除</Button>
